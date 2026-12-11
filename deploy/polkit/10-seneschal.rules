@@ -1,0 +1,22 @@
+// Seneschal R1 (MS1a, docs/fase-3-orkestrator.md §4.2). Milik root, /etc/polkit-1/rules.d/.
+// User "seneschal" (daemon) HANYA boleh start/stop unit sesi seneschal-sesi-<slot>@<id>.service.
+// Semua aksi lain dari user itu ditolak eksplisit (termasuk set-property, restart, kill,
+// manage-unit-files, reload-daemon), sehingga polkit tidak jatuh ke aturan bawaan (auth_admin).
+// Nomor 10: dievaluasi sebelum aturan distro (50-*). ES5 saja (polkit memakai duktape).
+polkit.addRule(function (action, subject) {
+  if (subject.user !== "seneschal") {
+    return polkit.Result.NOT_HANDLED;
+  }
+  if (action.id === "org.freedesktop.systemd1.manage-units") {
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (
+      typeof unit === "string" &&
+      /^seneschal-sesi-(p1|p2|rev|plan)@[A-Za-z0-9-]+\.service$/.test(unit) &&
+      (verb === "start" || verb === "stop")
+    ) {
+      return polkit.Result.YES;
+    }
+  }
+  return polkit.Result.NO;
+});

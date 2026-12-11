@@ -1,0 +1,673 @@
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  buatPeluncurSystemd,
+  bukaStatusDaemon,
+  envGit,
+  type JembatanSlot,
+  jalankanDaemonCli,
+  jalankanGit,
+  KendaliJeda,
+  konfigGit,
+  kredensialGitDaemon,
+  NAMA_KREDENSIAL,
+  opsiKonfigGit,
+  type Peluncur,
+  PenghitungHarian,
+  peluncurProduksi,
+  perakitanProduksi,
+  periksaPerakitan,
+  ruangSpool,
+  unitWajib,
+  uraiKonfigDaemon,
+  uraiKonfigPerakitan,
+} from "../src/index.js";
+import { slotSandbox } from "../src/reviewer/sandbox.js";
+import { giliran, siapkanDir, UUID_A } from "./helpers.js";
+import { Klien, PeerPalsu, tungguHingga } from "./jembatan-helpers.js";
+import { dirSementara } from "./penjadwal-bantu.js";
+
+// biome-ignore lint/suspicious/noExplicitAny: palsu
+type Apa = any;
+
+const SLOT = ["p1", "p2", "rev", "plan"] as const;
+const UUID = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
+const kode = (k: string) => expect.objectContaining({ kode: k });
+const UID_PWA = 3100;
+
+/** Spool + direktori unit lengkap seperti sesudah MS2; `kurang` = jalur relatif yang TIDAK dibuat. */
+function lingkungan(kurang: string[] = []) {
+  const akar = dirSementara();
+  const spool = join(akar, "spool");
+  const dirUnit = join(akar, "unit");
+  const dir = ["", "sesi", "karantina", "akar", ...SLOT.map((s) => `akar/${s}`)];
+  for (const d of dir)
+    if (!kurang.includes(`spool/${d}`)) mkdirSync(join(spool, d), { recursive: true });
+  mkdirSync(dirUnit, { recursive: true });
+  for (const s of SLOT)
+    for (const u of unitWajib(s))
+      if (!kurang.includes(`unit/${u}`)) writeFileSync(join(dirUnit, u), "[Unit]\n");
+  const dirJembatan = join(akar, "jembatan");
+  for (const s of SLOT)
+    if (!kurang.includes(`jembatan/${s}`)) mkdirSync(join(dirJembatan, s), { recursive: true });
+  const passwd = join(akar, "passwd");
+  writeFileSync(
+    passwd,
+    SLOT.filter((s) => !kurang.includes(`passwd/${s}`))
+      .map(
+        (s, i) =>
+          `seneschal-agent-${s}:x:${2101 + i}:${2101 + i}::/nonexistent:/usr/sbin/nologin\n`,
+      )
+      .join("") +
+      (kurang.includes("passwd/pwa") ? "" : `hermes-pwa:x:${UID_PWA}:${UID_PWA}::/x:/bin/false\n`),
+  );
+  const dirPwa = join(akar, "pwa");
+  if (!kurang.includes("pwa")) mkdirSync(dirPwa);
+  return { akar, spool, dirUnit, dirJembatan, dirPwa, passwd };
+}
+
+describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertutup", () => {
+  it("uraiKonfigPerakitan: akun GitHub wajib; MC2 0/1; sesi per hari 0..10000; workflow CI opsional", () => {
+    expect(uraiKonfigPerakitan({ SENESCHAL_AKUN_GITHUB: "seneschal-bot" })).toEqual({
+      akunGithub: "seneschal-bot",
+      cairnMc2: false,
+      sesiPerHari: 20,
+      pwaUser: "hermes-pwa",
+    });
+    expect(
+      uraiKonfigPerakitan({
+        SENESCHAL_AKUN_GITHUB: "a-b",
+        SENESCHAL_CAIRN_MC2: "1",
+        SENESCHAL_SESI_PER_HARI: "5",
+        SENESCHAL_WORKFLOW_CI: "ci.yml",
+        SENESCHAL_PWA_USER: "pwa_x",
+        SENESCHAL_PWA_CGROUP: "/system.slice/hermes-client.service",
+      }),
+    ).toEqual({
+      akunGithub: "a-b",
+      cairnMc2: true,
+      sesiPerHari: 5,
+      workflowCI: "ci.yml",
+      pwaUser: "pwa_x",
+      pwaCgroup: "/system.slice/hermes-client.service",
+    });
+    for (const env of [
+      {},
+      { SENESCHAL_AKUN_GITHUB: "-salah" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_CAIRN_MC2: "ya" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_SESI_PER_HARI: "99999" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_SESI_PER_HARI: "-1" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_WORKFLOW_CI: "../x" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_USER: "Root:x" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_CGROUP: "/system.slice/../x" },
+      { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_CGROUP: "relatif" },
+    ])
+      expect(() => uraiKonfigPerakitan(env)).toThrow(kode("KONFIG_DAEMON_TIDAK_VALID"));
+  });
+
+  it("ruangSpool (Z18): jalur SESI (sesi/<id>/…) untuk --add-dir/brief, jalur HOST (akar/<slot>/<id>/…) untuk daemon", () => {
+    const { spool } = lingkungan();
+    const r = ruangSpool(spool)("reviewer", "rev", UUID, "T-1");
+    expect(r).toEqual({
+      masuk: join(spool, "sesi", UUID, "masuk"),
+      keluar: join(spool, "akar", "rev", UUID, "keluar"),
+      jalurSesi: {
+        bundle: join(spool, "sesi", UUID, "siap", "basis.bundle"),
+        kerja: join(spool, "sesi", UUID, "kerja"),
+        keluar: join(spool, "sesi", UUID, "keluar"),
+      },
+      clone: join(spool, "sesi", UUID, "kerja"),
+      cloneSesi: true,
+      // W2 #111: HEAD sesudah giliran dari berkas milik ROOT yang ditulis helper pasca (bukan git di clone slot).
+      headPasca: { berkas: join(spool, "akar", "rev", UUID, "klon.head"), uidPemilik: 0 },
+    });
+    expect(statSync(r.masuk).isDirectory()).toBe(true);
+    // <id> milik daemon hanya berisi masuk/ (helper pra menolak tanaman lain).
+    expect(readdirSync(join(spool, "sesi", UUID))).toEqual(["masuk"]);
+    // Deps offline: hanya pekerja mendapat jalur `deps` (bind read-only opsional dari cache root).
+    expect(ruangSpool(spool)("pekerja", "p1", UUID, "T-1").jalurSesi.deps).toBe(
+      join(spool, "sesi", UUID, "deps"),
+    );
+    expect(() => ruangSpool(spool)("pekerja", "x" as never, UUID, "T-1")).toThrow();
+    expect(() => ruangSpool(spool)("pekerja", "p1", "../x", "T-1")).toThrow();
+  });
+
+  it("periksaPerakitan: spool/slot/unit sesi+kotak kurang → PERAKITAN_TIDAK_LENGKAP dengan daftar jalur", () => {
+    const ok = lingkungan();
+    expect(() => periksaPerakitan(ok.spool, ok.dirUnit, ok.dirJembatan)).not.toThrow();
+    for (const kurang of [
+      "spool/akar/rev",
+      "spool/karantina",
+      "spool/sesi",
+      "unit/seneschal-sesi-p2@.service",
+      "unit/seneschal-kotak-plan@.service",
+      "jembatan/rev",
+    ]) {
+      const l = lingkungan([kurang]);
+      let pesan = "";
+      try {
+        periksaPerakitan(l.spool, l.dirUnit, l.dirJembatan);
+      } catch (e) {
+        expect(e).toMatchObject({ kode: "PERAKITAN_TIDAK_LENGKAP" });
+        pesan = (e as Error).message;
+      }
+      expect(pesan).toContain(kurang.replace(/^(spool|unit)\//, ""));
+    }
+  });
+});
+
+describe("W1 #111: credential git ke github.com (repo privat) tanpa token di argv/env/log", () => {
+  const TOKEN = "ghs_RAHASIAuji0123456789abcdef";
+  it("berkas 0600 di <status>/git (0700); helper hanya memuat jalur; git credential fill mendapat token HANYA untuk https://github.com", async () => {
+    const status = dirSementara();
+    const helper = kredensialGitDaemon(status, TOKEN);
+    expect(helper).not.toContain(TOKEN);
+    const berkas = join(status, "git", "kredensial");
+    expect(helper).toContain(berkas);
+    expect(statSync(berkas).mode & 0o777).toBe(0o600);
+    expect(statSync(join(status, "git")).mode & 0o777).toBe(0o700);
+    expect(readFileSync(berkas, "utf8")).toBe(`${TOKEN}\n`);
+    const k = konfigGit({ helperKredensial: helper, batasWaktuMs: 10_000 });
+    // argv git (`-c` tetap) dan env git tak memuat token.
+    expect(JSON.stringify([opsiKonfigGit(k), envGit(k)])).not.toContain(TOKEN);
+    const isi = await jalankanGit(k, ["credential", "fill"], {
+      stdin: "protocol=https\nhost=github.com\npath=adamramadhn/seneschal.git\n\n",
+    });
+    expect(isi.kode).toBe(0);
+    expect(isi.stdout).toContain("username=x-access-token\n");
+    expect(isi.stdout).toContain(`password=${TOKEN}\n`);
+    // Host lain: helper tak dipanggil (dicakup ke https://github.com), tanpa prompt → gagal, tanpa token.
+    const lain = await jalankanGit(k, ["credential", "fill"], {
+      stdin: "protocol=https\nhost=contoh.invalid\n\n",
+    });
+    expect(lain.kode).not.toBe(0);
+    expect(lain.stdout + lain.stderr).not.toContain(TOKEN);
+    // Ditulis ulang atomik saat start berikutnya (token berganti), tanpa sisa tmp.
+    kredensialGitDaemon(status, `${TOKEN}2`);
+    expect(readFileSync(berkas, "utf8")).toBe(`${TOKEN}2\n`);
+    expect(readdirSync(join(status, "git"))).toEqual(["kredensial"]);
+  });
+
+  it("jalur status yang tak bisa dikutip / token berbentuk salah → ditolak", () => {
+    expect(() => kredensialGitDaemon("/a'b", TOKEN)).toThrow(kode("KONFIG_DAEMON_TIDAK_VALID"));
+    expect(() => kredensialGitDaemon("relatif", TOKEN)).toThrow(kode("KONFIG_DAEMON_TIDAK_VALID"));
+    expect(() => kredensialGitDaemon(dirSementara(), "a b'c;d")).toThrow(
+      kode("KREDENSIAL_TIDAK_VALID"),
+    );
+  });
+});
+
+describe("W3 #111: pemetaan slot → peluncur produksi", () => {
+  const tanpa = (): Peluncur => ({
+    jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }),
+  });
+
+  it("pabrik: p1/p2 = unit sesi slot itu sendiri; rev/plan = sandbox slot itu; spool sama (S3)", () => {
+    const panggil: unknown[] = [];
+    const pabrik = {
+      sistem: (k: unknown) => {
+        panggil.push(["sistem", k]);
+        return tanpa();
+      },
+      sandbox: (s: string, sp: string) => {
+        panggil.push(["sandbox", s, sp]);
+        return tanpa();
+      },
+    };
+    for (const s of SLOT) peluncurProduksi(s, "/sp", pabrik);
+    expect(panggil).toEqual([
+      ["sistem", { slot: "p1", spool: "/sp" }],
+      ["sistem", { slot: "p2", spool: "/sp" }],
+      ["sandbox", "rev", "/sp"],
+      ["sandbox", "plan", "/sp"],
+    ]);
+  });
+
+  it("systemctl palsu: giliran p2 men-start seneschal-sesi-p2@<id> (bukan p1), masuk/ di spool perakitan", async () => {
+    const d = siapkanDir();
+    const spool = join(d.akar, "spool");
+    const log = join(d.akar, "sesilog");
+    mkdirSync(spool);
+    mkdirSync(log);
+    const argv: string[][] = [];
+    const systemctl = async (a: readonly string[]) => {
+      argv.push([...a]);
+      return a[0] === "list-units" ? { kode: 0, stdout: "" } : { kode: 1, stdout: "" };
+    };
+    for (const slot of ["p1", "p2"] as const) {
+      const p = peluncurProduksi(slot, spool, {
+        sistem: (k) => buatPeluncurSystemd({ ...k, logSesi: log, systemctl, pollMs: 1 }),
+        sandbox: () => {
+          throw new Error("bukan sandbox");
+        },
+      });
+      await giliran("x", d, { peluncur: p });
+    }
+    expect(argv.filter((a) => a.includes("start")).map((a) => a.at(-1))).toEqual([
+      `seneschal-sesi-p1@${UUID_A}.service`,
+      `seneschal-sesi-p2@${UUID_A}.service`,
+    ]);
+    expect(existsSync(join(spool, "sesi", UUID_A, "masuk", "parameter.json"))).toBe(true);
+  });
+
+  it("produksi: rev/plan didaftarkan sebagai sandbox SLOT MASING-MASING (tak tertukar)", () => {
+    const spool = dirSementara();
+    // S3: spool perakitan diteruskan ke sandbox (jalur relatif ditolak SEBELUM pendaftaran → bukti diteruskan).
+    for (const slot of ["rev", "plan"] as const)
+      expect(() => peluncurProduksi(slot, "relatif")).toThrow(
+        expect.objectContaining({ kode: "KONFIG_TIDAK_VALID" }),
+      );
+    expect(slotSandbox(peluncurProduksi("rev", spool))).toBe("rev");
+    expect(slotSandbox(peluncurProduksi("plan", spool))).toBe("plan");
+  });
+});
+
+describe("seneschal daemon dengan perakitan produksi", () => {
+  const io = (env: Record<string, string | undefined>, sinyal?: AbortSignal) => {
+    const log: Apa[] = [];
+    return { log, io: { env, galat: (t: string) => void log.push(JSON.parse(t)), sinyal } };
+  };
+  const dirKredensial = () => {
+    const d = dirSementara();
+    for (const n of NAMA_KREDENSIAL)
+      writeFileSync(join(d, n), `RAHASIA-${n}-0123456789\n`, { mode: 0o600 });
+    return d;
+  };
+  const prosesPalsu = { on: () => {}, off: () => {}, exit: () => {} } as Apa;
+  const ENV = {
+    SENESCHAL_REPO: "adamramadhn/seneschal",
+    SENESCHAL_PROJECT: "PRJ-1",
+    SENESCHAL_CAIRN_URL: "http://127.0.0.1:9",
+    SENESCHAL_AKUN_GITHUB: "seneschal-bot",
+    SENESCHAL_SESI_PER_HARI: "7",
+  };
+
+  it("spool/unit/jembatan/user slot tak lengkap → keluar 1 PERAKITAN_TIDAK_LENGKAP SEBELUM kunci/status disentuh", async () => {
+    // passwd/pwa: direktori PWA ada (tmpfiles terpasang) tetapi user PWA tidak → gagal-tertutup.
+    for (const kurang of ["spool/akar/p2", "jembatan/p1", "passwd/rev", "passwd/pwa"]) {
+      const l = lingkungan([kurang]);
+      const status = dirSementara();
+      const a = io({ ...ENV, CREDENTIALS_DIRECTORY: dirKredensial() });
+      expect(
+        await jalankanDaemonCli(["--status-dir", status], a.io, perakitanProduksi(l), {
+          proses: prosesPalsu,
+          awalanKredensial: "/",
+        }),
+      ).toBe(1);
+      expect([kurang, a.log.at(-1)]).toMatchObject([
+        kurang,
+        { kode_galat: "PERAKITAN_TIDAK_LENGKAP" },
+      ]);
+      expect(existsSync(join(status, "daemon.lock"))).toBe(false);
+    }
+  });
+
+  it("lengkap (S2 #111): task SIAP di status + Cairn palsu → terjeda (tanpa jeda.json) TAK ada sesi/jatah; sesudah lanjut sesi dimulai; rahasia tak di env/log", async () => {
+    const l = lingkungan(["pwa"]); // tanpa /run/seneschal/pwa: tanpa server PWA
+    const status = dirSementara();
+    // Task siap: alur pekerja T-5 di status daemon (seperti sesudah spec/kontrak disetujui).
+    const st0 = await bukaStatusDaemon({ dir: status });
+    st0.mulaiAlur("T-5", "adamramadhn/seneschal");
+    st0.tutup();
+    // Harian baru = habis (gagal-tertutup) sampai pemilik me-reset; jatah tersedia agar jeda satu-satunya penahan.
+    new PenghitungHarian(status, 7).reset();
+    const henti = new AbortController();
+    const dipakai: string[] = [];
+    let dijalankan = 0;
+    const palsu = (slot: string): Peluncur => {
+      dipakai.push(slot);
+      return {
+        jalankan: async () => {
+          dijalankan++;
+          return { jenis: "spawn_gagal", alasan: "UJI" };
+        },
+      };
+    };
+    // Cairn palsu: task T-5 ada (build), tanpa approval menunggu → bukan `waiting`, kandidat penjadwal.
+    const cairn: string[] = [];
+    const kirimCairn = async (_m: string, j: string) => {
+      cairn.push(j);
+      if (j === "/ledger/tasks/T-5")
+        return {
+          id: "T-5",
+          project: "PRJ-1",
+          status: "build",
+          judul: "fitur",
+          repo: ENV.SENESCHAL_REPO,
+        };
+      return [];
+    };
+    const a = io(
+      { ...ENV, SENESCHAL_INTERVAL_DETIK: "5", CREDENTIALS_DIRECTORY: dirKredensial() },
+      henti.signal,
+    );
+    const catatan: Apa[] = [];
+    let socket = false;
+    const jalan = jalankanDaemonCli(
+      ["--status-dir", status],
+      a.io,
+      perakitanProduksi({
+        spool: l.spool,
+        dirUnit: l.dirUnit,
+        dirJembatan: l.dirJembatan,
+        passwd: l.passwd,
+        dirPwa: l.dirPwa,
+        peluncurSlot: palsu,
+        timpa: {
+          unit: { daftarUnitAktif: async () => [] },
+          kirimCairn: kirimCairn as Apa,
+          catat: (k) => {
+            if (catatan.length === 0)
+              socket = ["p1", "p2", "rev", "plan"].every((x) =>
+                existsSync(join(l.dirJembatan, x, "sock")),
+              );
+            catatan.push(k);
+          },
+        },
+      }),
+      { proses: prosesPalsu, awalanKredensial: "/" },
+    );
+    const mulai = () => catatan.filter((k) => k.kejadian === "sesi_mulai");
+    try {
+      // Langkah pertama menilai T-5 sebagai kandidat (data Cairn dibaca) ...
+      expect(await tungguHingga(() => cairn.includes("/ledger/tasks/T-5"), 10_000)).toBe(true);
+      await new Promise((r) => setTimeout(r, 300));
+      // ... tetapi tanpa jeda.json = terjeda: tak ada sesi, spawn, atau jatah harian.
+      expect(mulai()).toEqual([]);
+      expect(dijalankan).toBe(0);
+      expect(existsSync(join(status, "jeda.json"))).toBe(false); // daemon tak menulis jeda
+      expect(new PenghitungHarian(status, 7).intip()).toEqual({ boleh: true, sisa: 7 });
+      // Kontrol: pemilik melanjutkan → langkah berikut (≤ interval 5 dtk) memulai sesi T-5.
+      new KendaliJeda(status).lanjut();
+      expect(await tungguHingga(() => mulai().length > 0, 15_000)).toBe(true);
+      expect(mulai()[0]).toMatchObject({ kunci: "T-5", jenis: "pekerja" });
+    } finally {
+      henti.abort();
+    }
+    expect(await jalan).toBe(0);
+    expect(dipakai.sort()).toEqual(["p1", "p2", "plan", "rev"]);
+    expect(socket).toBe(true); // jembatan per slot menyala (langkah 5) selama daemon berjalan
+    expect(existsSync(join(l.dirJembatan, "p1", "sock"))).toBe(false); // dan ditutup saat henti
+    expect(a.log).toContainEqual(
+      expect.objectContaining({ kejadian: "pwa_tak_dipasang", dir: l.dirPwa }),
+    );
+    expect(existsSync(join(status, "mirror", "adamramadhn__seneschal.git"))).toBe(true);
+    // W1 #111: credential git dari credential github-token (berkas 0600), tak pernah di log.
+    expect(readFileSync(join(status, "git", "kredensial"), "utf8")).toBe(
+      "RAHASIA-github-token-0123456789\n",
+    );
+    expect(statSync(join(status, "git", "kredensial")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(status, "log")).mode & 0o777).toBe(0o700);
+    expect(JSON.parse(readFileSync(join(status, "harian-maks.json"), "utf8")).maks).toBe(7);
+    const semua = JSON.stringify([a.log, catatan]);
+    expect(semua).not.toContain("RAHASIA-");
+    for (const k of ["GH_TOKEN", "CAIRN_TOKEN"]) expect(process.env[k]).toBeUndefined();
+    expect(JSON.stringify(process.env)).not.toContain("RAHASIA-");
+  }, 40_000);
+
+  it("W1 #111: KlienGh (push) memakai git BER-credential berkas status; token tak di process.env", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    try {
+      const rakit = perakitanProduksi({
+        ...l,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+      })(k, kred, { env: ENV, catat: () => {} });
+      const r = await rakit(st);
+      const git = (r.rekonsiliasi[0] as Apa).github.c.git;
+      expect(git.helperKredensial).toContain(join(status, "git", "kredensial"));
+      expect(git.helperKredensial).not.toContain("RAHASIA");
+      expect(readFileSync(join(status, "git", "kredensial"), "utf8")).toBe(
+        "RAHASIA-gh-0123456789\n",
+      );
+      expect(JSON.stringify(process.env)).not.toContain("RAHASIA");
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("PWA (PR-3): socket <dirPwa>/pwa.sock 0660, uid PWA dari passwd; henti_paksa slot = jeda tercatat lalu batalkan", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    // Pilot T-4: PR/head task berasal dari alur daemon (Cairn tanpa MC2 tak membawa `pr`/`head_sha`).
+    const H = "d".repeat(40);
+    const st0 = await bukaStatusDaemon({ dir: status });
+    st0.mulaiAlur("T-9", "adamramadhn/seneschal");
+    st0.terapkanAlur("T-9", { jenis: "pr", pr: 124, head: H });
+    st0.tutup();
+    const henti = new AbortController();
+    const a = io({ ...ENV, CREDENTIALS_DIRECTORY: dirKredensial() }, henti.signal);
+    const peer = new PeerPalsu({
+      uid: UID_PWA,
+      pid: 9,
+      cgroup: "0::/system.slice/hermes-client.service\n",
+    });
+    const catatan: Apa[] = [];
+    const jalan = jalankanDaemonCli(
+      ["--status-dir", status],
+      a.io,
+      perakitanProduksi({
+        ...l,
+        peer,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        timpa: { unit: { daftarUnitAktif: async () => [] }, catat: (k) => void catatan.push(k) },
+      }),
+      { proses: prosesPalsu, awalanKredensial: "/" },
+    );
+    const sock = join(l.dirPwa, "pwa.sock");
+    try {
+      expect(await tungguHingga(() => existsSync(sock), 10_000)).toBe(true);
+      expect(statSync(sock).mode & 0o777).toBe(0o660);
+      const k = await Klien.hubung(sock);
+      k.kirim({ v: 2, id: "t-2", op: "tugas" });
+      expect(await k.baca()).toMatchObject({
+        v: 2,
+        id: "t-2",
+        ok: true,
+        hasil: {
+          tugas: [{ task: "T-9", pr: 124, head: H, repo: "adamramadhn/seneschal", putaran: 0 }],
+        },
+      });
+      k.kirim({ v: 1, id: "t-1", op: "tugas" });
+      const v1 = (await k.baca()) as Apa;
+      expect(v1).toMatchObject({ v: 1, id: "t-1", ok: true });
+      expect(v1.hasil.tugas[0]).toMatchObject({ task: "T-9", pr: 124, head: H });
+      expect(Object.keys(v1.hasil.tugas[0]).sort()).toEqual(
+        ["diperbarui", "head", "pr", "slot", "status", "task"].sort(),
+      );
+      k.kirim({ v: 1, id: "r-1", op: "lanjut" });
+      expect(await k.baca()).toMatchObject({
+        id: "r-1",
+        ok: true,
+        hasil: { jeda: { terjeda: false } },
+      });
+      k.kirim({ v: 1, id: "r-2", op: "henti_paksa", arg: { slot: "p1" } });
+      expect(await k.baca()).toMatchObject({
+        id: "r-2",
+        ok: true,
+        hasil: { jeda: { terjeda: true, sebab: "DIJEDA" } },
+      });
+      k.tutup();
+      // uid lain ditolak.
+      peer.info = { uid: UID_PWA + 1, pid: 9, cgroup: "0::/x\n" };
+      const asing = await Klien.hubung(sock);
+      asing.kirim({ v: 1, id: "r-3", op: "status" });
+      expect(await asing.baca()).toMatchObject({ ok: false, galat: "PEER_DITOLAK" });
+      asing.tutup();
+    } finally {
+      henti.abort();
+    }
+    expect(await jalan).toBe(0);
+    expect(existsSync(sock)).toBe(false);
+    expect(JSON.stringify(catatan)).not.toContain("RAHASIA-");
+  }, 30_000);
+
+  it("S1 #113: henti_paksa <slot> lewat socket PWA → jeda tercatat LALU SiklusDaemon.batalkanSesi membatalkan sesi berjalan", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const st0 = await bukaStatusDaemon({ dir: status });
+    st0.mulaiAlur("T-5", "adamramadhn/seneschal");
+    st0.tutup();
+    new PenghitungHarian(status, 7).reset();
+    new KendaliJeda(status).lanjut();
+    const henti = new AbortController();
+    const catatan: Apa[] = [];
+    // Sesudah sesi T-5 dimulai, data Cairn sesi itu DITAHAN: sesi tetap berjalan sampai dilepas tes.
+    let lepas: () => void = () => {};
+    const ditahan = new Promise<void>((r) => {
+      lepas = r;
+    });
+    const kirimCairn = async (_m: string, j: string) => {
+      if (j === "/ledger/tasks/T-5" && catatan.some((k) => k.kejadian === "sesi_mulai"))
+        await ditahan;
+      if (j === "/ledger/tasks/T-5")
+        return { id: "T-5", project: "PRJ-1", status: "build", repo: ENV.SENESCHAL_REPO };
+      return [];
+    };
+    const peer = new PeerPalsu({ uid: UID_PWA, pid: 9, cgroup: "0::/x\n" });
+    const a = io({ ...ENV, CREDENTIALS_DIRECTORY: dirKredensial() }, henti.signal);
+    const jalan = jalankanDaemonCli(
+      ["--status-dir", status],
+      a.io,
+      perakitanProduksi({
+        ...l,
+        peer,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        timpa: {
+          unit: { daftarUnitAktif: async () => [] },
+          kirimCairn: kirimCairn as Apa,
+          catat: (k) => void catatan.push(k),
+        },
+      }),
+      { proses: prosesPalsu, awalanKredensial: "/" },
+    );
+    const sock = join(l.dirPwa, "pwa.sock");
+    try {
+      expect(
+        await tungguHingga(() => catatan.some((k) => k.kejadian === "sesi_mulai"), 10_000),
+      ).toBe(true);
+      const mulai = catatan.find((k) => k.kejadian === "sesi_mulai");
+      expect(mulai).toMatchObject({ kunci: "T-5", jenis: "pekerja" });
+      expect(await tungguHingga(() => existsSync(sock), 10_000)).toBe(true);
+      const k = await Klien.hubung(sock);
+      k.kirim({ v: 1, id: "r-1", op: "henti_paksa", arg: { slot: mulai.slot } });
+      expect(await k.baca()).toMatchObject({ ok: true, hasil: { jeda: { terjeda: true } } });
+      k.tutup();
+      expect(catatan).toContainEqual({
+        kejadian: "sesi_dibatalkan",
+        target: mulai.slot,
+        jumlah: 1,
+      });
+      expect(JSON.parse(readFileSync(join(status, "jeda.json"), "utf8"))).toMatchObject({
+        terjeda: true,
+      });
+    } finally {
+      lepas();
+      henti.abort();
+    }
+    expect(await jalan).toBe(0);
+  }, 30_000);
+
+  it("S2 #113: server PWA gagal menyala → jembatan yang sudah menyala dihentikan, galat diteruskan (keluar non-nol)", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    chmodSync(l.dirPwa, 0o500); // socket PWA tak bisa dibuat (EACCES)
+    const a = io({ ...ENV, CREDENTIALS_DIRECTORY: dirKredensial() });
+    let socketJembatan = false;
+    try {
+      const kode = await jalankanDaemonCli(
+        ["--status-dir", status],
+        a.io,
+        perakitanProduksi({
+          ...l,
+          peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+          timpa: {
+            unit: { daftarUnitAktif: async () => [] },
+            catat: () => {
+              socketJembatan ||= existsSync(join(l.dirJembatan, "p1", "sock"));
+            },
+          },
+        }),
+        { proses: prosesPalsu, awalanKredensial: "/" },
+      );
+      expect(kode).not.toBe(0);
+    } finally {
+      chmodSync(l.dirPwa, 0o700);
+    }
+    for (const s of SLOT) expect(existsSync(join(l.dirJembatan, s, "sock"))).toBe(false);
+    expect(existsSync(join(l.dirPwa, "pwa.sock"))).toBe(false);
+    expect(socketJembatan).toBe(false); // timer tak pernah jalan: start gagal di langkah 5
+    // Galat EACCES listen PWA diteruskan ke titik masuk (bukan ditelan): daemon_gagal, tanpa server/timer.
+    expect(a.log.at(-1)).toMatchObject({ kejadian: "daemon_gagal" });
+  });
+
+  it("S4 #112: setelahSesi siklus produksi = JembatanSlot.cabut (kapabilitas sesi dicabut sesudah sesi)", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    let j: JembatanSlot | undefined;
+    const st = await bukaStatusDaemon({ dir: status });
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        amatiJembatan: (x) => {
+          j = x;
+        },
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      const masuk = join(l.spool, "sesi", UUID, "masuk");
+      mkdirSync(masuk, { recursive: true });
+      const kap = j?.registri.terbitkan({
+        dirSpool: masuk,
+        slot: "p1",
+        sesi: UUID,
+        uid: 2101,
+        task: "T-5",
+        project: "PRJ-1",
+        ttlMs: 60_000,
+      });
+      expect(j?.registri.berlakuId(kap?.id as string)).toBe(true);
+      (r.siklus as Apa).k.setelahSesi("p1", UUID);
+      expect(j?.registri.berlakuId(kap?.id as string)).toBe(false);
+      expect(existsSync(kap?.path as string)).toBe(false);
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("daemon tak pernah membaca /etc/seneschal-sesi (token OAuth sesi milik egress): tak ada di kode", () => {
+    const src = join(import.meta.dirname, "..", "src");
+    const berkas = (d: string): string[] =>
+      readdirSync(d, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? berkas(join(d, e.name)) : e.name.endsWith(".ts") ? [join(d, e.name)] : [],
+      );
+    for (const f of berkas(src)) {
+      const kode = readFileSync(f, "utf8")
+        .split("\n")
+        .filter((b) => !/^\s*(\*|\/\/|\/\*)/.test(b))
+        .join("\n");
+      expect([f, kode.includes("/etc/seneschal-sesi")]).toEqual([f, false]);
+    }
+  });
+});

@@ -1,0 +1,17 @@
+# Spool sesi Seneschal (MS1a, N6): image loop XFS berukuran tetap dengan project quota per slot,
+# terpisah dari filesystem DB Cairn dan layanan produksi. Milik root, /etc/systemd/system/.
+# Tanpa noexec: pekerja menjalankan node_modules/.bin/* (npm test) dari clone di spool; interpreter
+# di /usr tetap bisa menjalankan skrip apa pun, jadi noexec hanya mematahkan alur sah. nosuid/nodev
+# tetap (ditambah NoNewPrivileges/RestrictSUIDSGID di unit sesi).
+[Unit]
+Description=Spool sesi Seneschal (XFS berkuota)
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+
+[Mount]
+What=/var/lib/seneschal-spool/spool.img
+Where=/var/spool/seneschal
+Type=xfs
+Options=loop,prjquota,nodev,nosuid,noatime
+
+[Install]
+WantedBy=local-fs.target

@@ -1,0 +1,6 @@
+# Unit LUAR sesi Seneschal slot plan (MS1b-5). Milik root. Semua properti ada di drop-in bersama
+# seneschal-sesi-.service.d/10-luar.conf (pra → kotak → pasca). %i = id sesi (UUID), %j = slot ("plan").
+# Tidak pernah di-enable: hanya di-start/stop daemon lewat polkit (R1), satu unit per giliran.
+[Unit]
+Description=Sesi Seneschal slot plan (%i)
+Documentation=file:/usr/local/share/doc/seneschal/README.md

@@ -1,0 +1,105 @@
+# Daemon Seneschal (M5b, docs/fase-3-orkestrator.md §4.2, §6.2). Milik root, /etc/systemd/system/.
+# Kode deterministik: penjadwal, antrean, gerbang, jembatan MCP (socket per slot), API PWA. TIDAK pernah
+# menjalankan claude; sesi LLM ada di unit seneschal-sesi-<slot>@ yang di-start/stop lewat polkit R1
+# (deploy/polkit/10-seneschal.rules: user seneschal hanya start/stop unit itu).
+#
+# Kontrak titik masuk (siklus daemon dari #90/M5a2): `seneschal daemon --status-dir <dir>`; rahasia HANYA
+# dari $CREDENTIALS_DIRECTORY/{github-token,cairn-agent-token,cairn-system-token} (tak pernah env/argv);
+# konfigurasi non-rahasia lewat drop-in milik root seneschal.service.d/20-konfig.conf (Environment=
+# SENESCHAL_REPO, SENESCHAL_PROJECT [+ SENESCHAL_CAIRN_URL/INTERVAL_DETIK/HENTI_DETIK]), tak pernah rahasia.
+# Di-enable tahap m3 (deploy/README.md "Pemasangan M5b") TANPA start; ConditionPathExists melewati start
+# (bukan gagal berulang) selama kode orkestrator belum dipasang tahap m5 (menunggu titik masuk).
+[Unit]
+Description=Seneschal: daemon orkestrator
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/spool/seneschal /var/lib/seneschal /var/log/seneschal
+ConditionPathExists=/usr/local/lib/seneschal/orkestrator/dist/bin/seneschal.js
+# Crash berulang: berhenti setelah 5 kali dalam 10 menit (unit failed → alarm pemilik), bukan loop.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+# Unit failed → alarm ke journal (SyslogIdentifier seneschal-alarm, prioritas crit); kanal push = M6.
+OnFailure=seneschal-gagal@%n.service
+
+[Service]
+Type=exec
+User=seneschal
+Group=seneschal
+ExecStart=/usr/bin/node --max-old-space-size=1024 /usr/local/lib/seneschal/orkestrator/dist/bin/seneschal.js daemon --status-dir /var/lib/seneschal
+Restart=on-failure
+RestartSec=10
+# S13/K5: token root:root 0600 di /etc/seneschal (direktori root 0700); hanya PID 1 yang membacanya,
+# daemon menerima salinan di $CREDENTIALS_DIRECTORY (tak terbaca user lain, hilang saat unit berhenti).
+LoadCredential=github-token:/etc/seneschal/github-token
+LoadCredential=cairn-agent-token:/etc/seneschal/cairn-agent-token
+LoadCredential=cairn-system-token:/etc/seneschal/cairn-system-token
+# Penagihan (riset ToS M5b): variabel yang memindahkan autentikasi/tagihan claude/gh ke API berbayar atau
+# penyedia lain tak boleh datang dari env manajer systemd (DefaultEnvironment/set-environment). Lapis
+# tambahan: env claude = allowlist wrapper, dan proxy egress membuang x-api-key lalu memakai Bearer OAuth.
+# + token GitHub/Cairn lewat env (ENV_TERLARANG titik masuk, src/daemon/masuk.ts): daemon menolak start bila ada.
+UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN CAIRN_TOKEN
+UMask=0077
+LimitCORE=0
+LimitNOFILE=8192
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=seneschal
+# Stop: SIGTERM hanya ke proses utama (daemon menghentikan anak git/gh/systemctl sendiri), SIGKILL ke sisa
+# cgroup setelah TimeoutStopSec. Unit sesi TIDAK ada di cgroup ini: sesi berjalan terus saat daemon
+# restart (§6.2). TimeoutStopSec = plafon kendali PWA (BATAS_SYSTEMCTL_JOB_MS 540 + 60 = 600 dtk): operasi
+# kendali yang sedang berjalan (mis. stop unit sesi) boleh selesai sebelum daemon dibunuh.
+KillMode=mixed
+TimeoutStopSec=600
+
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+# L5: TANPA ProtectProc=invisible (peer jembatan/PWA diidentifikasi lewat SO_PEERPIDFD + /proc/<pid>/cgroup
+# milik uid lain). U2: TANPA ProcSubset=pid (/proc/pressure dibaca untuk gerbang sumber daya).
+# J1: daemon men-spawn helper /usr/local/lib/seneschal/seneschal-peer (root 0755, tahap m3) per koneksi PWA/
+# jembatan: TANPA NoExecPaths/ExecPaths, /usr/local/lib/seneschal tak di InaccessiblePaths, dan syscall helper
+# (execve, getsockopt SO_PEERCRED/SO_PEERPIDFD, openat/read /proc, poll pidfd, write) ⊂ @system-service.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Node (V8 JIT) butuh halaman W+X.
+MemoryDenyWriteExecute=no
+# AF_UNIX: socket jembatan/PWA, D-Bus (systemctl). AF_INET/AF_INET6: Cairn (http://127.0.0.1:7420) dan
+# GitHub (gh/git HTTPS ke api.github.com/github.com). Daemon tak lewat proxy egress: proxy itu hanya
+# untuk API Anthropic milik sesi (N4), dan daemon tak pernah memanggil API LLM.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Tujuan IP: loopback (Cairn, stub DNS 127.0.0.53) dan internet publik (GitHub; rentang IP-nya berubah,
+# jadi tak di-allowlist). Ditutup: link-local (metadata cloud 169.254.169.254), multicast, privat, CGNAT, ULA.
+IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+# Rahasia OAuth sesi, Cairn, dan image spool bukan urusan daemon. /var/spool/seneschal/akar TIDAK ditutup
+# (review #101 W1): daemon membaca keluar/ (root:seneschal 0750, bundle hasil pekerja) dan HEAD clone
+# rev/plan (Z15/Z18) di akar/<slot>/<id>; tetap read-only (ProtectSystem=strict), dan izin berkas menutup
+# sisanya (akar/ dan akar/<slot> root 0711, siap/ root:<slot> 0750, config/ milik slot 0700).
+InaccessiblePaths=-/etc/seneschal -/etc/seneschal-sesi -/etc/cairn -/var/lib/seneschal-spool
+# Tulis hanya: status (§6.2, 0700), spool sesi masuk/ (sesi/ root:seneschal 1770), karantina bundle
+# (seneschal 0700, project XFS 1000; review #101 W2), socket jembatan per slot, socket PWA (opsional:
+# di-bind hanya bila sudah ada saat unit start, jadi pasang seneschal-pwa.conf lalu restart daemon).
+# Log sesi /var/log/seneschal dibaca lewat grup.
+ReadWritePaths=/var/lib/seneschal /var/spool/seneschal/sesi /var/spool/seneschal/karantina /run/seneschal/jembatan -/run/seneschal/pwa
+MemoryMax=2G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

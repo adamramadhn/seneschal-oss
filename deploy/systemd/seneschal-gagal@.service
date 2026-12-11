@@ -1,0 +1,39 @@
+# Alarm unit Seneschal gagal (M5b). Milik root, /etc/systemd/system/. Dipicu OnFailure= unit daemon
+# (instance = nama unit yang gagal, mis. seneschal-gagal@seneschal.service.service). Hanya menulis satu baris
+# alarm ke journal (`journalctl -t seneschal-alarm -p crit`); kanal ke HP pemilik menyusul (M6). Tanpa
+# akses berkas/jaringan apa pun.
+[Unit]
+Description=Seneschal: alarm unit %i gagal
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+# Tanpa dependensi bawaan (After=basic.target, Conflicts=shutdown.target): alarm tetap tercatat walau unit
+# daemon gagal saat boot awal atau shutdown. Unit ini sendiri tanpa OnFailure=, jadi tak ada rantai alarm.
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+ExecStart=/usr/bin/printf "SENESCHAL_ALARM unit=%i status=failed\n"
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=seneschal-alarm
+SyslogLevel=crit
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

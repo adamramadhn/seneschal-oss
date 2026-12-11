@@ -1,0 +1,74 @@
+# Proxy egress Seneschal (MS1b, docs/fase-3-orkestrator.md §4.2 Jaringan, L6). Milik root.
+# Satu-satunya pemegang token OAuth langganan: menyisipkan Authorization ke permintaan API sesi yang
+# datang lewat socket unix per slot (/run/seneschal/egress/<slot>/api.sock). Sesi dan daemon tidak
+# pernah bisa membaca token. User tetap (bukan DynamicUser) karena direktori socket per slot dimilikinya.
+[Unit]
+Description=Seneschal: proxy egress sesi (penyisip autentikasi API)
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+After=network-online.target
+Wants=network-online.target
+# Crash berulang (mis. OOM) tidak boleh membuat unit gagal permanen: selalu dicoba lagi tiap RestartSec.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=seneschal-egress
+Group=seneschal-egress
+# Heap V8 dibatasi di bawah MemoryMax (bawaan Node dihitung dari RAM fisik, bukan cgroup): GC bekerja
+# sebelum OOM cgroup membunuh proxy untuk semua slot.
+ExecStart=/usr/bin/node --max-old-space-size=256 /usr/local/lib/seneschal/egress.mjs
+Restart=on-failure
+RestartSec=2
+LoadCredential=claude-oauth:/etc/seneschal-sesi/claude-oauth
+# Penagihan (riset ToS M5b): variabel yang memindahkan autentikasi/tagihan claude ke API berbayar atau
+# penyedia lain tak boleh datang dari env manajer systemd (DefaultEnvironment/set-environment). Lapis
+# tambahan: env claude = allowlist wrapper, dan proxy egress membuang x-api-key lalu memakai Bearer OAuth.
+UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX
+UMask=0007
+LimitCORE=0
+# 4 slot × ≤ 64 koneksi masuk + koneksi hulu + cadangan.
+LimitNOFILE=4096
+# Log JSON per permintaan (slot, method, jalur, status); tanpa header/token.
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=no
+InaccessiblePaths=-/etc/cairn -/etc/seneschal -/var/lib/seneschal -/var/spool/seneschal -/var/log/seneschal
+ReadWritePaths=/run/seneschal/egress
+MemoryMax=512M
+TasksMax=64
+# Tak ada tujuan lokal/privat: hanya API Anthropic publik (lapis eBPF). IP publik host (NAT, tak ada di
+# antarmuka) ditambahkan drop-in MS2 20-ip-host.conf; matriks-host memeriksanya.
+# Kecuali stub resolver systemd-resolved 127.0.0.53 (host: hosts "files dns", resolv.conf → 127.0.0.53,
+# tanpa libnss-resolve): tanpa ini proxy tak bisa resolve api.anthropic.com dan semua permintaan 502.
+# Allow menang atas Deny untuk alamat yang sama (systemd.resource-control).
+IPAddressAllow=127.0.0.53/32
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+{
+  "name": "@seneschal/cairn",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "Cairn: ledger Seneschal (project, task, pending, approval, antrean, event)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "bin": {
+    "cairn-server": "./dist/bin/server.js",
+    "cairn-mcp": "./dist/bin/mcp.js",
+    "cairn-migrate": "./dist/bin/migrate.js",
+    "cairn-backup": "./dist/bin/backup.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "dev:server": "tsx src/bin/server.ts",
+    "dev:mcp": "tsx src/bin/mcp.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "better-sqlite3": "^13.2.0",
+    "hono": "^4.13.23",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

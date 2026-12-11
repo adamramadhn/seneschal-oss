@@ -1,0 +1,21 @@
+# Batas bersama semua sesi Seneschal (MS1a, docs/fase-3-orkestrator.md §4.5). Milik root.
+# Mengandaikan host ≥ 3 CPU. Puncak 4 sesi (2 pekerja + reviewer + perencana) berbagi jatah ini; sisa
+# RAM dan minimal 1 CPU penuh tetap untuk layanan produksi. Batas per sesi ada di drop-in sesi.
+[Unit]
+Description=Seneschal: batas bersama sesi LLM
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+Before=slices.target
+
+[Slice]
+CPUQuota=200%
+CPUWeight=20
+IOWeight=20
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=0
+TasksMax=2048
+# Hanya berlaku bila systemd-oomd aktif (paket systemd-oomd; opsional, tidak dipasang).
+# Tanpa oomd, MemoryMax di atas tetap membuat OOM kernel memilih korban di dalam slice ini saja.
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=60%
+ManagedOOMSwap=kill

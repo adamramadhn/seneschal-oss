@@ -1,0 +1,11 @@
+# Templat KOTAK (sandbox) sesi Seneschal slot rev (MS1a §4.2, MS1b-5). Milik root.
+# Keempat templat hanya berbeda di User=/Group=; semua properti sandbox ada di drop-in bersama
+# seneschal-kotak-.service.d/10-sandbox.conf. %i = id sesi (UUID), %j = slot ("rev").
+# Tidak pernah di-enable; di-start hanya oleh unit luar seneschal-sesi-%j@%i (bukan daemon, R1).
+[Unit]
+Description=Sandbox sesi Seneschal slot rev (%i)
+Documentation=file:/usr/local/share/doc/seneschal/README.md
+
+[Service]
+User=seneschal-agent-rev
+Group=seneschal-agent-rev
