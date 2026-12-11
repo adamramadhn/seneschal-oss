@@ -943,8 +943,8 @@ mode tunnel diuji `uji-claude-tiruan.mjs` terhadap biner ter-pin (tahap 10 MS2),
 yang **tidak boleh** terjangkau token GitHub daemon; harus repo sungguhan, bukan nama karangan), `SHA` (commit `main` yang disetujui, 40 heks), `IP_HARAP` (IP publik host; saat
 cutover `<IP_HOST>`, jangan disalin buta), token OAuth (`claude setup-token`), token GitHub daemon.
 
-**Tahap 0 — variabel dan checkout.** Repo PRIVAT: clone sebagai root dengan HOME asli (credential helper
-root), tanpa prompt. Direktori induk dibuat `mktemp -d` (nama acak, atomik, milik root 0755): jalur yang bisa
+**Tahap 0 — variabel dan checkout.** Repo PUBLIK: clone sebagai root (tanpa kredensial dan tanpa prompt;
+bila clone gagal, skrip berhenti gagal-tertutup). Direktori induk dibuat `mktemp -d` (nama acak, atomik, milik root 0755): jalur yang bisa
 ditebak dari argv `git clone` di `/proc` tak bisa ditanam lebih dulu oleh user lokal. Semua git memakai
 `-c safe.directory=` (daftar dikosongkan: cek kepemilikan berlaku walau ada `safe.directory=*` global), tanpa
 fsmonitor/hook. Galat menghapus direktori itu.
@@ -956,7 +956,7 @@ cd /root
 SHA=__SHA__
 IP_HARAP=__IP__
 case "$SHA $IP_HARAP" in *__*) echo "GAGAL: placeholder __SHA__/__IP__ belum diganti"; exit 1 ;; esac
-REMOTE=https://github.com/adamramadhn/seneschal
+REMOTE=https://github.com/adamramadhn/seneschal-oss
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 ENVF=/root/seneschal-ms2-$TS.env
 echo "$SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "GAGAL: SHA bukan 40 heks"; exit 1; }
@@ -1632,7 +1632,7 @@ echo "TAHAP m4 OK" | tee -a "/root/seneschal-ms2-$TS.tahap"
 **Tahap m5 — kode orkestrator + start terjeda.** Argumen pemilik, semua non-rahasia
 (ditulis ke drop-in `seneschal.service.d/20-konfig.conf` sebagai `SENESCHAL_<KUNCI>`):
 
-- `__REPO__`: repo yang dikelola, repo terdaftar K5 (mis. `adamramadhn/seneschal`);
+- `__REPO__`: repo yang dikelola, repo terdaftar K5 (mis. `adamramadhn/seneschal-oss`);
 - `__PROJECT__`: proyek Cairn repo itu (`PRJ-n`);
 - `__AKUN_GITHUB__`: **login GitHub pemilik token daemon** (`/etc/seneschal/github-token`), wajib;
 - opsional (nilai di blok = bawaan titik masuk): `CAIRN_MC2` `0` (`1` hanya setelah Cairn MC-D), `SESI_PER_HARI`

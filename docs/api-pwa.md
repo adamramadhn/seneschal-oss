@@ -96,7 +96,7 @@ v2 = kunci v1 **plus** `repo`, `putaran`, `kode` (ketiganya wajib, boleh `null`;
 
 ```json
 {"task": "T-7", "status": "berjalan", "slot": "p1", "pr": 12, "head": "<sha 40 hex>", "diperbarui": "<ISO>",
- "repo": "adamramadhn/seneschal", "putaran": 1, "kode": "CI:GAGAL"}
+ "repo": "adamramadhn/seneschal-oss", "putaran": 1, "kode": "CI:GAGAL"}
 ```
 
 - `status` ∈ `antre`, `berjalan`, `menunggu_ci`, `menunggu_review`, `menunggu_pemilik`, `di_antrean_merge`, `selesai`,
