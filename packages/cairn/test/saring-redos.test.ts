@@ -68,18 +68,30 @@ describe("penyaring: tahan ReDoS", () => {
       ledger: Ledger.buka(":memory:"),
       token: { owner: "o".repeat(40), system: "s".repeat(40), agent: "a".repeat(40), readonly: RO },
     });
+    const minta = (path: string) =>
+      app.request(path, { headers: { authorization: `Bearer ${RO}` } });
+    // Pemanasan: request pertama ikut menanggung JIT/inisialisasi app, bukan regresi ReDoS.
+    await minta("/ledger/tasks/T-0");
     for (const path of [
       `/ledger/tasks/${"1.1.".repeat(3500)}`,
       `/ledger/approvals/${"a:".repeat(7000)}`,
       `/ledger/projects/${"::a".repeat(4700)}/digest`,
     ]) {
-      const t0 = performance.now();
-      const r = await app.request(path, { headers: { authorization: `Bearer ${RO}` } });
-      const teks = await r.text();
-      expect(performance.now() - t0, path.slice(0, 30)).toBeLessThan(50);
-      expect(r.status).toBe(404);
-      expect(teks.length).toBeLessThan(300);
-      expect(JSON.parse(teks).error.pesan).toMatch(/tidak ditemukan \(id lebih dari 64 karakter\)/);
+      // Waktu terbaik dari 3 request (pola ms(), versi async) untuk meredam derau CI;
+      // regresi ReDoS tetap terdeteksi karena memakan 0,4–3,4 dtk pada setiap percobaan.
+      let terbaik = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        const r = await minta(path);
+        const teks = await r.text();
+        terbaik = Math.min(terbaik, performance.now() - t0);
+        expect(r.status).toBe(404);
+        expect(teks.length).toBeLessThan(300);
+        expect(JSON.parse(teks).error.pesan).toMatch(
+          /tidak ditemukan \(id lebih dari 64 karakter\)/,
+        );
+      }
+      expect(terbaik, path.slice(0, 30)).toBeLessThan(50);
     }
     const r = await app.request("/ledger/tasks/T-99", {
       headers: { authorization: `Bearer ${RO}` },
