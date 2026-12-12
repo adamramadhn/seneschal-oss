@@ -266,7 +266,9 @@ export function bacaKuota7d(headers, dibacaMs) {
  * Tulis atomik berkas bacaan: sementara di direktori yang sama (`O_EXCL|O_NOFOLLOW`, 0640) → fsync → rename.
  * Grup berkas = grup direktori (setgid, tmpfiles), jadi daemon (grup `seneschal`) bisa membacanya.
  */
-export function tulisBacaanKuota(path, bacaan) {
+export function tulisBacaanKuota(path, bacaan, io = {}) {
+  const tutup = io.closeSync ?? closeSync;
+  const tulis = io.writeSync ?? writeSync;
   const dir = path.slice(0, path.lastIndexOf("/"));
   const nama = path.slice(path.lastIndexOf("/") + 1);
   const tmp = `${dir}/.${nama}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -275,13 +277,19 @@ export function tulisBacaanKuota(path, bacaan) {
     fd = openSync(tmp, K.O_WRONLY | K.O_CREAT | K.O_EXCL | K.O_NOFOLLOW, 0o640);
     fchmodSync(fd, 0o640);
     const b = Buffer.from(`${JSON.stringify(bacaan)}\n`);
-    for (let n = 0; n < b.length; ) n += writeSync(fd, b, n);
+    for (let n = 0; n < b.length; ) n += tulis(fd, b, n);
     fsyncSync(fd);
-    closeSync(fd);
-    fd = -1;
+    const f = fd;
+    fd = -1; // sudah dilepas ke closeSync: jangan ditutup dua kali di jalur galat
+    tutup(f);
     renameSync(tmp, path);
   } catch (e) {
-    if (fd >= 0) closeSync(fd);
+    // Pembersihan best effort di SETIAP jalur gagal (tulis/close/rename): tak pernah melempar, sementara dibuang.
+    if (fd >= 0) {
+      try {
+        tutup(fd);
+      } catch {}
+    }
     try {
       unlinkSync(tmp);
     } catch {}

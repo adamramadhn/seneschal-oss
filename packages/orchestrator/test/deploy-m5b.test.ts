@@ -373,8 +373,10 @@ describe("m5b: pasang.sh", () => {
       "AMBANG_MINGGUAN_MAKS PROBE_PER_HARI LEPAS_BILA_AMBANG_DINAIKKAN",
     );
     expect(tahap("m6")).not.toContain("LEPAS_BILA");
-    expect(t).toContain("ambang=${4:-40}");
-    const val = t.slice(t.indexOf("  ambang=${4:-40}"), t.indexOf('  echo "ambang cadangan'));
+    // Ekspansi shell `${4:-40}` disusun dari potongan: literal biasa memicu noTemplateCurlyInString.
+    const ekspansi = ["ambang=$", "{4:-40}"].join("");
+    expect(t).toContain(ekspansi);
+    const val = t.slice(t.indexOf(`  ${ekspansi}`), t.indexOf('  echo "ambang cadangan'));
     for (const [v, ok] of [
       ["", true],
       ["0", true],

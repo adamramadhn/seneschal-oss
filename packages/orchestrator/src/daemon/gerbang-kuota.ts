@@ -30,6 +30,11 @@ export type HasilGerbangKuota = { boleh: true } | { boleh: false; sebab: SebabTa
 /** Backoff probe sesudah probe gagal: 1, 2, 4, 8 ... menit, plafon 60 menit; direset oleh probe yang berhasil. */
 export const BACKOFF_PROBE_DASAR_MS = 60_000;
 export const BACKOFF_PROBE_MAKS_MS = 60 * 60_000;
+/**
+ * Jarak minimum antar peluncuran probe (konstanta, bukan env): berlaku di atas backoff, juga sesudah probe yang
+ * berhasil. Tanpa ini kegagalan start beruntun menghabiskan anggaran 24/hari dalam ~30 menit.
+ */
+export const JEDA_PROBE_MIN_MS = 20 * 60_000;
 
 export interface RingkasanKuota {
   terbaca: boolean;
@@ -105,6 +110,8 @@ export class GerbangKuota {
   /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
   private probeGagal = 0;
   private probeBolehMs = 0;
+  /** Waktu peluncuran probe terakhir (memori; restart = mulai bersih). */
+  private probeTerakhirMs = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly o: OpsiGerbangKuota) {
     // Jeda ambang bertahan lintas restart (deploy/crash/OOM/reboot): dimuat dari DB, tanpa audit ganda.
@@ -412,6 +419,11 @@ export class GerbangKuota {
     const probe = this.o.probe;
     if (!probe || this.sedangProbe) return;
     const kini = this.o.jam();
+    // Jarak minimum antar probe, tak peduli backoff/keberhasilan: tanpa anggaran, tanpa hitungan gagal baru.
+    if (kini - this.probeTerakhirMs < JEDA_PROBE_MIN_MS) {
+      this.catat({ kejadian: "kuota_probe_ditunda", sebab: "jeda_minimum" });
+      return;
+    }
     // Backoff sesudah probe gagal: tanpa anggaran, tanpa hitungan gagal baru.
     if (kini < this.probeBolehMs) {
       this.catat({ kejadian: "kuota_probe_ditunda", sebab: "backoff" });
@@ -427,6 +439,7 @@ export class GerbangKuota {
       this.catat({ kejadian: "kuota_probe_ditolak", sebab: "anggaran_habis" });
       return;
     }
+    this.probeTerakhirMs = kini;
     this.sedangProbe = true;
     const sebelum = this.terbaik?.dibaca ?? 0;
     let galat = false;

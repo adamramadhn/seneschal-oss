@@ -628,6 +628,105 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     }
   });
 
+  it("restart + daftar unit gagal dibaca + utilisasi ≥ plafon: henti paksa TETAP dicoba dan audit henti_plafon ditulis (gagal-tertutup)", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    let daftar = 0;
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        // Daemon baru start: `siklus.berjalan()` kosong; sesi nyata hanya ada sebagai unit systemd (tak terdaftar).
+        bacaKuota: () => ({
+          utilisasi: 0.95,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca: Date.now(),
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        timpa: {
+          unit: {
+            daftarUnitAktif: async () => {
+              daftar++;
+              throw new Error("systemctl tak tersedia");
+            },
+          },
+          kirimCairn: (async () => []) as Apa,
+        },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      await (r.siklus as Apa).langkah();
+      // jumlahBerjalan + hentikanSemua masing-masing membaca daftar unit: henti paksa benar-benar dicoba.
+      expect(daftar).toBeGreaterThanOrEqual(2);
+      expect(st.daftarAuditKuota(20).find((a) => a.kejadian === "henti_plafon")).toMatchObject({
+        sebab: "daftar_unit_gagal",
+        jumlah: 0,
+      });
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("henti_plafon: sesi probe ikut dihentikan tetapi TAK dihitung di audit (hanya sesi kerja)", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    let units: string[] = [];
+    let utilisasi = 0.1;
+    let dibaca = Date.now() - 180_000; // basi: sesi baru wajib probe
+    const dihentikan: string[] = [];
+    try {
+      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      new PenghitungHarian(status, 7).reset();
+      new KendaliJeda(status).lanjut();
+      const r = await perakitanProduksi({
+        ...l,
+        bacaKuota: () => ({
+          utilisasi,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca,
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        peluncurProbe: {
+          jalankan: async (s) => {
+            // Probe menghasilkan bacaan segar di atas plafon; unit probe + satu sesi kerja masih aktif.
+            const id = s.argumen[1] as string;
+            utilisasi = 0.95;
+            dibaca = Date.now();
+            units = [`seneschal-sesi-plan@${id}.service`, `seneschal-sesi-p1@${UUID_A}.service`];
+            return { jenis: "keluar", kode: 0, sinyal: null };
+          },
+        },
+        penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
+        timpa: {
+          unit: { daftarUnitAktif: async () => units },
+          kirimCairn: (async () => []) as Apa,
+        },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      await (r.siklus as Apa).langkah();
+      expect(dihentikan).toHaveLength(2); // probe tetap dihentikan
+      expect(dihentikan).toContain(`p1:${UUID_A}`);
+      expect(st.daftarAuditKuota(20).find((a) => a.kejadian === "henti_plafon")).toMatchObject({
+        jumlah: 1, // hanya sesi kerja
+        gagal: 0,
+      });
+    } finally {
+      st.tutup();
+    }
+  });
+
   it("pemantau kuota berjalan di timer SENDIRI ~60 dtk (terpisah dari interval siklus), berhenti saat server dihentikan", async () => {
     const l = lingkungan(["pwa"]);
     const status = dirSementara();

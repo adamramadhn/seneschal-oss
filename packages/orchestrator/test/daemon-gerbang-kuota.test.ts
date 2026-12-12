@@ -3,6 +3,7 @@ import {
   type BacaanKuota,
   GalatKuota,
   GerbangKuota,
+  JEDA_PROBE_MIN_MS,
   jawabanSah,
   type OpsiGerbangKuota,
   PenghitungProbe,
@@ -239,7 +240,7 @@ describe("GerbangKuota.gerbangMulai: bacaan ≤ 60 dtk atau SATU probe; probe ta
     const d = dunia();
     d.tulis(20, 90_000);
     for (let i = 1; i <= 3; i++) {
-      d.maju(i === 1 ? 1000 : i === 2 ? 61_000 : 121_000); // melewati backoff probe (1, 2 menit)
+      d.maju(JEDA_PROBE_MIN_MS); // melewati jarak minimum (di atas backoff 1, 2 menit)
       expect(await d.g.gerbangMulai(), `percobaan ${i}`).toEqual({
         boleh: false,
         sebab: "KUOTA_TAK_TERBACA",
@@ -285,14 +286,14 @@ describe("GerbangKuota: anggaran probe (24/hari, terpisah dari SESI_PER_HARI)", 
     d.tulis(10, 1000);
     let hasil: unknown;
     for (let i = 0; i < 24; i++) {
-      d.maju(2 * UMUR_SEGAR_MS);
+      d.maju(JEDA_PROBE_MIN_MS);
       d.probe.efek = () => void d.tulis(10, 1000); // tiap probe menghasilkan bacaan baru
       hasil = await d.g.gerbangMulai();
       expect(hasil, `probe ${i + 1}`).toEqual({ boleh: true });
     }
     expect(d.probe.n).toBe(24);
     expect(d.anggaran.sisa()).toBe(0);
-    d.maju(2 * UMUR_SEGAR_MS);
+    d.maju(JEDA_PROBE_MIN_MS);
     expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
     expect(d.probe.n).toBe(24); // ke-25 tidak dijalankan
     expect(d.catatan).toContainEqual({ kejadian: "kuota_probe_ditolak", sebab: "anggaran_habis" });
@@ -689,6 +690,34 @@ describe("GerbangKuota: jeda ambang BERTAHAN lintas restart (DB), dua nilai sakl
     expect(d.kejadian()).not.toContain("keluar_ambang");
   });
 
+  it("saklar=1 tetapi ambang TAK dinaikkan: bacaan segar yang turun di bawah ambang sebelum resetsAt tak melepas jeda, tanpa probe", async () => {
+    const d = dunia({ lepas: true });
+    d.tulis(65, 1000);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    d.maju(10 * MENIT);
+    d.tulis(50, 500); // segar, di bawah ambang (60), tetapi ambang tak berubah dan belum resetsAt
+    await d.g.pantau(true);
+    expect(d.g.ringkasan().status).toBe("ambang");
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(0);
+    expect(d.kejadian()).toEqual(["masuk_ambang"]);
+    expect(d.status.jedaAmbangKuota()).not.toBeNull();
+  });
+
+  it("opsi lepasBilaAmbangDinaikkan DIHILANGKAN = mati (bawaan): ambang dinaikkan di atas utilisasi segar tak melepas", async () => {
+    const d = dunia();
+    d.tulis(65, 1000);
+    await d.g.gerbangMulai();
+    const g2 = d.buat({ lepasBilaAmbangDinaikkan: undefined });
+    d.tulis(65, 500);
+    const r = await g2.aturAmbang(70, 1);
+    expect(r.status).toBe("ambang");
+    d.maju(10 * MENIT);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(0);
+    expect(d.kejadian()).not.toContain("keluar_ambang");
+  });
+
   it("saklar=1: sesudah restart, ambang dinaikkan di atas utilisasi segar melepas (sebab ambang_diubah)", async () => {
     const d = dunia({ lepas: true });
     d.tulis(65, 1000);
@@ -726,9 +755,9 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
     for (let i = 0; i < 9; i++) {
       d.tulis(10, 120_000); // bacaan basi-tapi-terbaca; probe tak menolong
       const sebelum = d.probe.n;
-      // maju sampai tepat sebelum backoff berakhir: tak ada probe
+      // maju sampai tepat sebelum backoff/jarak minimum berakhir (yang terlama): tak ada probe
       if (i > 0) {
-        d.maju((jeda[i - 1] as number) * MENIT - 1000);
+        d.maju(Math.max(jeda[i - 1] as number, JEDA_PROBE_MIN_MS / MENIT) * MENIT - 1000);
         d.tulis(10, 120_000);
         await d.g.gerbangMulai();
         expect(d.probe.n, `dalam backoff ${i}`).toBe(sebelum);
@@ -748,11 +777,51 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
     d.tulis(10, 120_000);
     await d.g.gerbangMulai();
     d.probe.efek = undefined;
-    d.maju(2 * UMUR_SEGAR_MS);
+    d.maju(JEDA_PROBE_MIN_MS);
     d.tulis(10, 120_000);
     const sebelum = d.probe.n;
     await d.g.gerbangMulai();
-    expect(d.probe.n).toBe(sebelum + 1); // langsung boleh lagi (bukan menunggu backoff lama)
+    expect(d.probe.n).toBe(sebelum + 1); // boleh lagi (bukan menunggu backoff lama)
+  });
+
+  it("jarak minimum antar probe: kegagalan start beruntun tak melebihi ceil(jendela/jarak) probe, anggaran tak terkuras", async () => {
+    const d = dunia({ probeMaks: 24 });
+    const jendelaMs = 6 * 60 * MENIT;
+    const awal = d.sekarang();
+    // Probe selalu gagal start (melempar) dan bacaan basi: gerbang dipukul tiap 30 dtk selama jendela.
+    const g = d.buat({
+      probe: async () => {
+        d.probe.n++;
+        throw new Error("start gagal");
+      },
+    });
+    while (d.sekarang() - awal < jendelaMs) {
+      d.tulis(10, 120_000);
+      await g.gerbangMulai();
+      d.maju(30_000);
+    }
+    expect(d.probe.n).toBeLessThanOrEqual(Math.ceil(jendelaMs / JEDA_PROBE_MIN_MS));
+    expect(d.probe.n).toBeGreaterThan(1);
+    expect(d.anggaran.sisa()).toBe(24 - d.probe.n);
+    expect(d.catatan).toContainEqual({ kejadian: "kuota_probe_ditunda", sebab: "jeda_minimum" });
+  });
+
+  it("jarak minimum juga berlaku sesudah probe BERHASIL (bukan hanya sesudah gagal); tepat di batas boleh lagi", async () => {
+    const d = dunia();
+    d.probe.efek = () => void d.tulis(10, 100);
+    d.tulis(10, 120_000);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    // Bacaan menua lagi, tetapi belum 20 menit sejak probe: tak ada probe baru (tanpa anggaran).
+    d.maju(JEDA_PROBE_MIN_MS - 1000);
+    d.tulis(10, 120_000);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    expect(d.anggaran.sisa()).toBe(23);
+    d.maju(1000);
+    d.tulis(10, 120_000);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(2);
   });
 
   it("slot plan dipegang perencana: probe ditunda TANPA anggaran dan TANPA dihitung gagal (tak jadi tak_terbaca karenanya)", async () => {

@@ -45,7 +45,11 @@ interface Egress {
   }): http.RequestListener;
   aturServer(srv: http.Server, terimaMs?: number): http.Server;
   bacaKuota7d(h: Record<string, unknown>, dibacaMs: number): BacaanEgress | null;
-  tulisBacaanKuota(path: string, b: BacaanEgress): void;
+  tulisBacaanKuota(
+    path: string,
+    b: BacaanEgress,
+    io?: { closeSync?: (fd: number) => void; writeSync?: (...a: never[]) => number },
+  ): void;
   PenulisKuota: new (o: {
     path: string;
     catat?: (x: unknown) => void;
@@ -1437,7 +1441,7 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
       const rusak = new E.PenulisKuota({
         path,
         jedaMs: 0,
-        tulis: (p, b) => {
+        tulis: (p) => {
           dipanggil++;
           // meniru kegagalan di tengah: target tak disentuh sebelum rename
           expect(readFileSync(p, "utf8")).toBe(awal);
@@ -1447,6 +1451,30 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
       rusak.masuk({ ...sah, [U]: "0.9" }, T + 1000);
       expect(dipanggil).toBe(1);
       expect(readFileSync(path, "utf8")).toBe(awal);
+    });
+    it("tulisBacaanKuota: berkas sementara dibuang di SETIAP jalur gagal (close/write/rename), pembersihan tak melempar", () => {
+      const galat = (nama: string) => () => {
+        throw new Error(nama);
+      };
+      const { d, path } = berkas();
+      const bacaan = E.bacaKuota7d(sah, T) as BacaanEgress;
+      // close gagal (close kedua pada jalur galat tak boleh mencegah unlink)
+      expect(() => E.tulisBacaanKuota(path, bacaan, { closeSync: galat("close") })).toThrow(
+        "close",
+      );
+      expect(readdirSync(d)).toEqual([]);
+      // write gagal: fd masih terbuka, close pembersihan juga gagal → tetap unlink dan galat asli yang naik
+      expect(() =>
+        E.tulisBacaanKuota(path, bacaan, {
+          writeSync: galat("tulis") as never,
+          closeSync: galat("close2"),
+        }),
+      ).toThrow("tulis");
+      expect(readdirSync(d)).toEqual([]);
+      // rename gagal (target = direktori)
+      mkdirSync(join(d, "7d.json"));
+      expect(() => E.tulisBacaanKuota(path, bacaan)).toThrow();
+      expect(readdirSync(d)).toEqual(["7d.json"]);
     });
     it("bacaan tertunda TIDAK dikosongkan oleh jawaban tanpa header sah: yang terakhir yang baik tetap tertulis", async () => {
       const ditulis: BacaanEgress[] = [];

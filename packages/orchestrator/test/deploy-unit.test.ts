@@ -480,7 +480,7 @@ describe("seneschal-egress.service (L6, N4)", () => {
     ["NoNewPrivileges", "yes"],
     ["CapabilityBoundingSet", ""],
     ["ProtectSystem", "strict"],
-    ["ReadWritePaths", "/run/seneschal/egress /run/seneschal/kuota"],
+    ["ReadWritePaths", "/run/seneschal/egress -/run/seneschal/kuota"],
     ["RestrictAddressFamilies", "AF_UNIX AF_INET AF_INET6"],
     ["LimitCORE", "0"],
     ["LimitNOFILE", "4096"],

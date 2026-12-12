@@ -348,7 +348,8 @@ m4() {
 
 # Kode orkestrator + konfigurasi + start TERJEDA. Argumen pemilik KUNCI=NILAI (non-rahasia; urai_konfig_m5):
 # REPO, PROJECT, AKUN_GITHUB wajib; CAIRN_MC2, SESI_PER_HARI, WORKFLOW_CI, PWA_USER, PWA_CGROUP, AMBANG_MINGGUAN_MAKS,
-# PROBE_PER_HARI opsional.
+# PROBE_PER_HARI, LEPAS_BILA_AMBANG_DINAIKKAN opsional (0/1, bawaan 0: 1 = ambang dinaikkan di atas bacaan segar
+# melepas jeda ambang seketika dan mengizinkan probe sebelum resetsAt; kunci env SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN).
 # Urutan: m1 + m4 OK dan lib terpasang = checkout → gerbang kode (perakitan #111 + jembatan #112 + PWA #113;
 # kurang → MENUNGGU, tak ada yang diubah) → build dist/ di unit transien DynamicUser (uid sekali pakai; tar
 # lewat stdin/stdout, --ignore-scripts) → ekstrak tervalidasi ke staging root + verifikasi ulang (find) + SHA →
