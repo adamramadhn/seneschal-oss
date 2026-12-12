@@ -59,7 +59,9 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 MemoryDenyWriteExecute=no
 InaccessiblePaths=-/etc/cairn -/etc/seneschal -/var/lib/seneschal -/var/spool/seneschal -/var/log/seneschal
-ReadWritePaths=/run/seneschal/egress
+# Socket per slot + bacaan kuota 7 hari (/run/seneschal/kuota/7d.json, tmpfiles: setgid seneschal-egress:seneschal
+# 2750). Direktori kuota WAJIB sudah ada sebelum unit start (tmpfiles lebih dulu), kalau tidak start gagal.
+ReadWritePaths=/run/seneschal/egress /run/seneschal/kuota
 MemoryMax=512M
 TasksMax=64
 # Tak ada tujuan lokal/privat: hanya API Anthropic publik (lapis eBPF). IP publik host (NAT, tak ada di

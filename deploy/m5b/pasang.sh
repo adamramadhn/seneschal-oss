@@ -328,7 +328,8 @@ m4() {
 }
 
 # Kode orkestrator + konfigurasi + start TERJEDA. Argumen pemilik KUNCI=NILAI (non-rahasia; urai_konfig_m5):
-# REPO, PROJECT, AKUN_GITHUB wajib; CAIRN_MC2, SESI_PER_HARI, WORKFLOW_CI, PWA_USER, PWA_CGROUP opsional.
+# REPO, PROJECT, AKUN_GITHUB wajib; CAIRN_MC2, SESI_PER_HARI, WORKFLOW_CI, PWA_USER, PWA_CGROUP, AMBANG_MINGGUAN_MAKS,
+# PROBE_PER_HARI opsional.
 # Urutan: m1 + m4 OK dan lib terpasang = checkout → gerbang kode (perakitan #111 + jembatan #112 + PWA #113;
 # kurang → MENUNGGU, tak ada yang diubah) → build dist/ di unit transien DynamicUser (uid sekali pakai; tar
 # lewat stdin/stdout, --ignore-scripts) → ekstrak tervalidasi ke staging root + verifikasi ulang (find) + SHA →
@@ -402,7 +403,7 @@ m5() {
   # 3) Validasi definitif: fungsi urai titik masuk dari kode yang AKAN dipasang, env persis drop-in, uid sekali
   #    pakai tanpa jaringan.
   set --
-  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP; do
+  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP AMBANG_MINGGUAN_MAKS PROBE_PER_HARI; do
     eval "v=\${K_$k}"
     [ -z "$v" ] || set -- "$@" -E "SENESCHAL_$k=$v"
   done

@@ -735,7 +735,8 @@ Daemon berjalan sebagai user `seneschal` (bukan root) dengan hardening penuh; sk
   berisi `GH_TOKEN`/`GITHUB_TOKEN`/`CAIRN_TOKEN`/SEMUA `ANTHROPIC_*`/`CLAUDE_CODE_*` → keluar 1 `RAHASIA_DI_ENV`
   (lapis kedua `UnsetEnvironment=`). Perakitan produksi (M5b-5) menambah: `SENESCHAL_AKUN_GITHUB` (login GitHub
   token daemon, wajib), `SENESCHAL_CAIRN_MC2` (`0`/`1`, bawaan 0), `SENESCHAL_SESI_PER_HARI` (0–10000, bawaan 20),
-  `SENESCHAL_WORKFLOW_CI` (opsional). Spool/unit sesi+kotak per slot, direktori `/run/seneschal/jembatan/<slot>`,
+  `SENESCHAL_WORKFLOW_CI` (opsional), `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan, bulat 1–100, bawaan 80),
+  `SENESCHAL_PROBE_PER_HARI` (anggaran probe kuota per hari, bulat 0–1000, bawaan 24; lihat "Ambang kuota mingguan runtime"). Spool/unit sesi+kotak per slot, direktori `/run/seneschal/jembatan/<slot>`,
   atau user `seneschal-agent-<slot>` (uid unik, dari `/etc/passwd`) belum ada → keluar 1
   `PERAKITAN_TIDAK_LENGKAP` sebelum `daemon.lock` diambil. Server PWA (PR-3) hanya dipasang bila `/run/seneschal/pwa`
   ada; bila ada, user `SENESCHAL_PWA_USER` (bawaan `hermes-pwa`) wajib ada di `/etc/passwd`, dan
@@ -839,7 +840,7 @@ Belum ditegakkan (kode daemon/egress; prasyarat M5a2/M5a3/M5b, lihat tabel):
   minimal 5 menit berlipat per limit beruntun, plafon 6 jam; plafon total 8 hari) + SATU alarm `BATAS_LAJU` per
   episode; antrean merge (tanpa LLM) tetap jalan. Jeda hanya di memori proses (restart = sesi berikutnya kena
   limit lagi lalu jeda lagi) dan belum tampil di status PWA.
-- **Cadangan kuota pemilik:** `GET https://api.anthropic.com/api/oauth/usage` (Bearer token OAuth yang sama,
+- **Cadangan kuota pemilik (DIGANTIKAN oleh "Ambang kuota mingguan runtime" di bawah; `GET /api/oauth/usage` terbukti 403 untuk setup-token dan TIDAK dipakai daemon; usul di bawah hanya catatan sejarah):** `GET https://api.anthropic.com/api/oauth/usage` (Bearer token OAuth yang sama,
   `anthropic-beta: oauth-2025-04-20`) → `five_hour.utilization`, `seven_day.utilization`; daemon berhenti
   mengambil kerja baru di ambang terkonfigurasi (pemilik kini memakai **40% mingguan** untuk pengembangan).
   Token hanya dipegang egress (L6, `LoadCredential=claude-oauth`); daemon **tidak** membaca token OAuth
@@ -865,6 +866,92 @@ Belum ditegakkan (kode daemon/egress; prasyarat M5a2/M5a3/M5b, lihat tabel):
   headless) → alarm pemilik jauh sebelumnya (mis. 30 hari) dari tanggal pemasangan token yang dicatat root
   saat tahap 5.
 
+### Ambang kuota mingguan runtime (header 7 hari egress + probe)
+
+Daemon menahan sesi BARU saat kuota langganan mingguan mencapai ambang, dan menghentikan paksa semua sesi di plafon.
+Keputusan pemilik (final): sumber data **hanya** header jawaban hulu yang dicatat proxy egress; `GET /api/oauth/usage`
+(403 untuk setup-token) dan `rate_limit_event` di stdout sesi **tidak** dipakai untuk keputusan pelonggaran.
+
+**1. Egress mencatat bacaan (sumber tepercaya).** Jawaban `POST /v1/messages` membawa
+`anthropic-ratelimit-unified-7d-utilization` (PECAHAN 0..1, mis. `0.71`), `…-7d-reset` (epoch detik) dan `…-7d-status`
+(`GET /api/claude_code/policy_limits` tidak membawanya). Bila KEDUANYA sah (utilisasi desimal ketat 0..1.5, reset bulat
+epoch waras), `egress.mjs` (`bacaKuota7d`, `PenulisKuota`) menulis atomik (sementara di direktori yang sama → fsync →
+rename) ke `/run/seneschal/kuota/7d.json`, mode 0640:
+`{"versi":1,"utilisasi":0.71,"resetsAt":1797000000,"status":"allowed"|null,"dibaca":<ms epoch jam EGRESS saat header tiba>}`.
+Direktori dibuat tmpfiles (`d /run/seneschal/kuota 2750 seneschal-egress seneschal -`, setgid: berkas bergrup `seneschal`
+tanpa egress menjadi anggota grup itu) dan masuk `ReadWritePaths` unit egress. Jawaban TANPA header sah tak menimpa bacaan
+terakhir (hanya menua). Tulis ≤ 1/dtk, yang TERBARU menang. Gagal tulis tak pernah mengganggu proxy: satu baris log
+`{"kuota_tulis":"gagal","errno":…}` tanpa nilai/header/token.
+
+**2. Daemon membaca dan menegakkan (gagal-tertutup).** `bacaBerkasKuota` (`penjadwal/kuota.ts`): `O_NOFOLLOW`, `fstat` pada
+fd yang sama, wajib berkas biasa milik uid `seneschal-egress` (dari `/etc/passwd`), bergrup grup daemon, mode persis 0640,
+≤ 4 KiB, JSON/bentuk/versi/rentang sah, `dibaca` ≤ 60 dtk di masa depan; penolakan apa pun = bacaan gagal. Cache 60 dtk.
+
+| Keadaan | Aturan |
+|---|---|
+| `tak_terbaca` | 3 percobaan beruntun gagal memperoleh bacaan segar, ATAU bacaan baik terakhir > 5 menit, ATAU isi berkas tak sah (segera), ATAU belum pernah ada bacaan. Sesi baru ditahan (`KUOTA_TAK_TERBACA`) **tanpa kunci manual**: `lanjut` pemilik hanya menghapus jeda manual dan tak melewati gerbang kuota |
+| gerbang sebelum sesi baru | bacaan ≤ 60 dtk wajib; tak segar → baca ulang berkas → SATU probe → baca ulang; probe tanpa bacaan lebih baru = percobaan gagal |
+| `ambang` | utilisasi ≥ ambang efektif = min(ambang tersimpan, plafon): sesi baru ditahan (`KUOTA_AMBANG`), sesi berjalan boleh selesai. Dilepas hanya oleh bacaan yang `dibaca`-nya SESUDAH `resetsAt` yang dicatat saat masuk dan < ambang. Selama ditahan dan sebelum `resetsAt` TIDAK ada probe (hemat kuota); sesudahnya probe berjalan lagi dengan aturan biasa. Sesudah reset bacaan masih ≥ ambang → tetap ditahan, `resetsAt` jendela baru dicatat |
+| plafon | utilisasi ≥ plafon (`SENESCHAL_AMBANG_MINGGUAN_MAKS`) → semua sesi berjalan dihentikan paksa (batalkan sesi proses daemon + stop unit, jalur `henti_paksa`; TANPA menyentuh jeda manual) + audit; sesi baru tetap ditahan (`ambang`) |
+| sesi berjalan | tiap langkah siklus membaca ulang berkas (cache 60 dtk, tanpa probe) untuk menegakkan plafon dan memperbarui status |
+
+Jeda manual (`jeda.json`) independen: modul kuota tidak pernah menyetel/menghapusnya. Gerbang kuota diperiksa SEBELUM
+`harian.catatMulai()`: sesi yang ditahan kuota tidak memakai `SESI_PER_HARI`. Ambang tersimpan di DB daemon (awal 60,
+rentang 1..plafon); root menurunkan plafon di bawah nilai tersimpan → ambang efektif = plafon dan status menampilkan keduanya.
+
+**3. Probe.** Dijalankan daemon HANYA bila ada sesi yang akan dimulai dan bacaan tak segar. Satu giliran haiku:
+`-p --model haiku --max-turns 1 --tools "" --strict-mcp-config --setting-sources user --no-session-persistence
+--output-format stream-json --verbose`, prompt tetap lewat stdin, tanpa repo (`kerja/` kosong: pra tanpa `basis.bundle`),
+lewat egress yang SAMA (mode tunnel, token placeholder). Keluaran sesi dibuang dan tak dipakai; hanya header yang dicatat egress.
+Prompt, model, dan flag ada di KODE ROOT (`sesi-lib.mjs`: `PROMPT_PROBE`, `MODEL_PROBE`, `ARGV_PROBE`); daemon hanya
+menulis `parameter.json` `{"jenis":"probe","model":"haiku","effort":"low","giliran":1,…}` dan `prompt.txt`, dan wrapper
+menolak selain itu (`JENIS_TIDAK_VALID` di slot selain `plan`, `MODEL_TIDAK_VALID`, `EFFORT_TIDAK_VALID`,
+`GILIRAN_TIDAK_VALID`, `SKEMA_TIDAK_VALID`, `PROMPT_TIDAK_VALID` bila prompt ≠ konstanta).
+**Pilihan peluncuran: unit `seneschal-sesi-plan@`/`seneschal-kotak-plan@` yang sudah ada (jenis `probe` hanya sah di
+slot `plan`).** Tanpa unit, user, direktori socket egress/jembatan, atau aturan polkit baru; sandbox, kuota XFS slot, dan
+`IPAddressDeny` kotak sama dengan perencana; slot `plan` tak berisi repo (pra tak meng-clone tanpa bundle) dan alatnya
+dikosongkan flag, jadi probe lebih sempit dari perencana. Paling banyak satu probe (mutex slot per proses + syarat slot
+kosong menurut systemd): slot `plan` terisi (perencana jalan) → `SLOT_AKTIF`, probe ditunda. Opsi lain yang ditolak:
+slot/unit khusus (menambah user, socket egress, polkit, kuota: permukaan root baru) dan memakai slot `rev`
+(bersaing dengan reviewer, yang lebih sering jalan daripada perencana). Sesudah giliran, daemon mengakhiri pohon sesi
+(`masuk/akhir` + `start` sekali lagi: wrapper keluar 0, pasca menghapus pohon); gagal = sisa disapu rekonsiliasi M5a3.
+Anggaran: `SENESCHAL_PROBE_PER_HARI` (0..1000, bawaan 24; root, tak bisa diubah dari UI), penghitung terpisah
+`probe-harian.json` di direktori status (batas hari WIB, tulis atomik + kunci, pola `harian.json`; rusak = habis hari
+itu). Habis → tak ada probe → bacaan menua → `tak_terbaca` sesudah 5 menit → sesi baru ditahan (gagal-tertutup).
+
+**4. Audit.** Tabel `audit_kuota` (hanya-tambah; pemicu menolak UPDATE/DELETE; tambahan aditif, `user_version` tetap 1) +
+baris journal `catat({kejadian: "kuota_…"})` untuk: `ambang_diubah` (lama, baru, uid peer), `masuk_ambang`,
+`keluar_ambang` (sebab `reset` | `ambang_diubah`), `henti_plafon` (jumlah sesi), `tak_terbaca_masuk`/`tak_terbaca_keluar`.
+Tanpa rahasia (angka, kode tetap, uid).
+
+**5. Tafsiran yang perlu dikonfirmasi pemilik.** Ambang DINAIKKAN di atas utilisasi segar saat jeda ambang → langsung lepas
+(audit `keluar_ambang` sebab `ambang_diubah`), dan probe boleh sebelum `resetsAt` bila bacaan terakhir sudah di bawah ambang baru.
+Seluruhnya ada di satu saklar `LEPAS_BILA_AMBANG_DINAIKKAN` (`daemon/gerbang-kuota.ts`); `false` = jeda ambang hanya lepas
+lewat reset jendela.
+
+**6. PWA v4** (`docs/api-pwa.md` §Kuota mingguan): op `kuota` (baca) dan `atur_ambang` (tulis, `{ambang: 1..plafon}`, laju
+kendali, audit dengan uid peer). Bentuk jawaban v1–v3 tak berubah.
+
+**Konfigurasi root** (drop-in `20-konfig.conf`, argumen m5 `AMBANG_MINGGUAN_MAKS=<1..100>` dan `PROBE_PER_HARI=<0..1000>`;
+tanpa argumen = kunci tak ditulis, bawaan daemon 80 dan 24 berlaku, jadi instalasi yang ada tetap jalan). Tahap m6 TIDAK
+membaca kunci ini: ambang 40% m6 tetap cadangan SEKALI untuk pemilik (argumen ke-4), bukan ambang runtime daemon.
+
+**Rencana deploy (host yang sudah terpasang).** Tidak ada user, grup, atau paket baru. Yang berubah:
+
+| Berkas | Dipasang oleh | Efek |
+|---|---|---|
+| `lib/egress.mjs` | MS2 tahap 3 (`install … deploy/lib/…`) | berlaku setelah restart egress (tahap 7) |
+| `systemd/seneschal-egress.service` (`ReadWritePaths` + `/run/seneschal/kuota`) | tahap 6 (+ `daemon-reload`) | berlaku setelah restart egress (tahap 7) |
+| `tmpfiles.d/seneschal.conf` (`/run/seneschal/kuota` 2750 `seneschal-egress:seneschal`) | tahap 6 (`systemd-tmpfiles --create`), juga m3 | direktori WAJIB ada sebelum egress di-restart |
+| `lib/sesi-lib.mjs`, `lib/sesi-wrapper.mjs` (jenis `probe`) | tahap 3 | berlaku di giliran sesi berikutnya (tanpa restart) |
+| kode orkestrator (`dist/`) + drop-in `20-konfig.conf` | m5 (tahap m4 lebih dulu bila perlu) | daemon baru; start terjeda |
+
+Urutan: tahap 0 → blok pra-pembaruan → **3 → 6 → 7** → 9 → 10 → 11 → (daemon di-stop selama pembaruan) m4 → **m5** → 12.
+Tahap 7 wajib (restart egress), dengan direktori kuota sudah ada dari tahap 6; unit egress tanpa direktori itu GAGAL start
+(`ReadWritePaths`). `sesi-helper.mjs` tak berubah. Egress lama + daemon baru = bacaan tak pernah ada → sesi baru ditahan
+`KUOTA_TAK_TERBACA` (gagal-tertutup, bukan galat). Rollback: kode daemon lama (`pulihkan` `.kode`) mengabaikan tabel/berkas
+baru; egress baru dengan daemon lama tak berbahaya (hanya menulis berkas yang tak dibaca).
+
 **Prasyarat M5b yang belum terpenuhi (per `main` saat dokumen ini ditulis):**
 
 | Prasyarat | Status / pemilik |
@@ -880,7 +967,7 @@ Belum ditegakkan (kode daemon/egress; prasyarat M5a2/M5a3/M5b, lihat tabel):
 | Token Cairn `agent` + `system` sebagai berkas root 0600 di `/etc/seneschal` | pemilik (saat tahap M5b) |
 | Cek ToS/kuota `claude -p` | orkestrator: riset selesai; butir deploy di atas sudah ditegakkan |
 | Daemon: `rate_limit_event` + exit 0/`success`/hasil kosong = limit → jeda antrean sampai `resetsAt` + alarm | M5a2/M5a3 (kode daemon) |
-| Cadangan kuota `/api/oauth/usage` (ambang mingguan 40%), lewat endpoint egress khusus daemon (usul) | keputusan orkestrator, lalu M5b (egress) + M5a2 (daemon) |
+| Cadangan kuota mingguan (ambang runtime) | **ada**: header 7 hari dicatat egress + gerbang daemon + probe + PWA v4 (bagian "Ambang kuota mingguan runtime"); `/api/oauth/usage` tidak dipakai |
 | Alarm kedaluwarsa token setup-token (±7 Des 2027) dari tanggal pasang yang dicatat root; jejak audit sesi/approval | M5b (deploy: catat tanggal) + daemon (alarm, audit) |
 | Usage credits akun tetap OFF | pemilik; gerbang eksplisit tahap m6 (`CREDITS-OFF`), cek ulang tiap upgrade biner |
 | Persetujuan pemilik atas laporan MS2 sebelum sesi nyata pertama | pemilik; gerbang eksplisit tahap m6 (`MS2-DISETUJUI`) |
@@ -1638,6 +1725,8 @@ echo "TAHAP m4 OK" | tee -a "/root/seneschal-ms2-$TS.tahap"
 - opsional (nilai di blok = bawaan titik masuk): `CAIRN_MC2` `0` (`1` hanya setelah Cairn MC-D), `SESI_PER_HARI`
   `20` (0–10000), `PWA_USER` `hermes-pwa`, `PWA_CGROUP` cgroup persis unit PWA (A3); `WORKFLOW_CI` (nama berkas
   workflow) boleh ditambahkan pemilik sebagai argumen `WORKFLOW_CI=<nama>`.
+  `AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan runtime, 1–100, bawaan daemon 80) dan `PROBE_PER_HARI` (anggaran probe, 0–1000,
+  bawaan daemon 24) juga opsional: tanpa argumen kuncinya tak ditulis (lihat "Ambang kuota mingguan runtime").
 
 Validasi dua lapis: pola di `deploy/m5b/fungsi.sh` (sama dengan titik masuk, dan menjaga isi drop-in) lalu
 fungsi `uraiKonfigDaemon` + `uraiKonfigPerakitan` dari `dist/` yang akan dipasang (definitif, termasuk repo
@@ -1695,7 +1784,9 @@ echo "TAHAP m5 OK" | tee -a "/root/seneschal-ms2-$TS.tahap"
 `CREDITS-OFF` hanya setelah pemilik memastikan usage credits akun Claude **mati** (jangan dinyalakan). Ambang
 kuota mingguan `P4` (bilangan bulat 0–100, bawaan 40, dicetak skrip; **bukan** dari env root). 40% adalah
 **cadangan untuk pemilik** (pemakaian Claude pribadinya), berbeda dengan aturan pause orkestrator 80%; ambang
-runtime daemon kelak dikonfigurasi `SENESCHAL_AMBANG_MINGGUAN` di `20-konfig.conf`. Di atas ambang → jangan
+runtime daemon memakai mekanisme terpisah: plafon `SENESCHAL_AMBANG_MINGGUAN_MAKS` di `20-konfig.conf` (argumen m5
+`AMBANG_MINGGUAN_MAKS`, bawaan 80) + ambang di DB daemon (awal 60; lihat "Ambang kuota mingguan runtime"); m6 sengaja **tidak**
+membaca kunci root itu. Di atas ambang → jangan
 `lanjut`, laporkan. Kuota dibaca sekali oleh root lewat `GET /api/oauth/usage` dengan token setup-token (tak
 dicetak; tanpa proxy env, **tanpa mengikuti redirect** agar header Authorization tak terbawa ke asal lain);
 **belum terbukti** token setup-token punya scope untuk endpoint itu. 401/403 bisa berarti token

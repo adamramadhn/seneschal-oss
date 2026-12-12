@@ -18,7 +18,7 @@ import type { Peluncur } from "../peluncur.js";
 import { GalatPenjadwal } from "../penjadwal/galat.js";
 import { type PenghitungHarian, simpanMaksHarian } from "../penjadwal/harian.js";
 import type { KendaliJeda } from "../penjadwal/jeda.js";
-import { putuskan, type TaskSiap } from "../penjadwal/keputusan.js";
+import { type HasilKuota, putuskan, type TaskSiap } from "../penjadwal/keputusan.js";
 import {
   type JenisSlot,
   rekonstruksiSlot,
@@ -30,6 +30,7 @@ import type { HasilGerbang } from "../penjadwal/sumberdaya.js";
 import { hapusCloneReview, siapkanCloneReview } from "../reviewer/clone.js";
 import type { HeadPasca } from "../reviewer/head-pasca.js";
 import { type FaseAlur, KODE_TASK_DIBATALKAN, type PeristiwaAlur } from "./fase.js";
+import type { HasilGerbangKuota } from "./gerbang-kuota.js";
 import { KODE_TANPA_COBA, langkahPerencanaan } from "./perencanaan.js";
 import type { AlurTercatat, StatusDaemon } from "./status.js";
 
@@ -71,6 +72,14 @@ export interface RuangSesi {
   selesai?: () => void;
 }
 
+/** Gerbang kuota mingguan untuk siklus (`GerbangKuota`; titik injeksi tes). */
+export interface KuotaSiklus {
+  /** Tiap langkah: pantau bacaan (cache 60 dtk, tanpa probe), terapkan plafon/ambang. */
+  pantau(): Promise<void>;
+  /** Sebelum memulai sesi baru: bacaan segar (probe bila perlu) lalu ambang. */
+  gerbangMulai(): Promise<HasilGerbangKuota>;
+}
+
 export interface KonfigSiklus {
   repo: string;
   /** Proyek Cairn tempat task repo ini ditemukan (`PRJ-n`). */
@@ -82,6 +91,11 @@ export interface KonfigSiklus {
   sumberDaya: () => Promise<HasilGerbang>;
   /** Sumber unit aktif (produksi `SumberUnitSystemd`); bawaan = sesi berjalan siklus ini (jalur lokal). */
   unit?: SumberUnit;
+  /**
+   * Gerbang kuota mingguan runtime. Produksi (perakitan) SELALU memasangnya; tanpa = tanpa gerbang kuota (tes
+   * siklus lama). Gagal-tertutup: galat gerbang = sesi baru ditahan `KUOTA_TAK_TERBACA`.
+   */
+  kuota?: KuotaSiklus;
   /** Cairn token `system` (kartu, approval, task, transisi). */
   kirimCairn: KirimCairn;
   antrean: KlienAntrean;
@@ -247,6 +261,7 @@ export class SiklusDaemon {
       await this.aman("ci", () => this.langkahCi());
       await this.aman("pemilik", () => this.langkahPemilik());
       await this.aman("antre", () => this.langkahAntre());
+      await this.aman("kuota", () => this.k.kuota?.pantau() ?? Promise.resolve());
       await this.aman("jadwal", () => this.jadwalkan());
     } finally {
       this.sedangLangkah = false;
@@ -527,17 +542,33 @@ export class SiklusDaemon {
         perencana.push(siap(id, "perencana", Number(id.slice(2)), p.dibuatMs));
     }
     const antrean: TaskSiap[] = [...alurSiap, ...perencana];
-    const keputusan = putuskan({
+    const masukan = (kuota?: HasilKuota) => ({
       jeda: this.k.kendali.baca(),
       slotKosong: tabel.kosong(),
       anomaliSlot,
       sumberDaya,
       harian: this.k.harian.periksa(),
+      ...(kuota && { kuota }),
       antrean,
       berjalan: [...this.jalan.keys()],
       maksMulai: this.k.maksMulai,
       sekarangMs: this.jam(),
     });
+    let keputusan = putuskan(masukan());
+    // Gerbang kuota HANYA bila ada sesi yang akan dimulai (probe tak dihabiskan percuma). Ditahan → keputusan
+    // dihitung ulang dengan `kuota` (semua `tunda`), sebelum `harian.catatMulai()`: jatah harian tak terpakai.
+    if (this.k.kuota && keputusan.some((kp) => kp.aksi === "mulai")) {
+      let g: HasilGerbangKuota;
+      try {
+        g = await this.k.kuota.gerbangMulai();
+      } catch {
+        g = { boleh: false, sebab: "KUOTA_TAK_TERBACA" };
+      }
+      if (!g.boleh) {
+        keputusan = putuskan(masukan({ boleh: false, alasan: g.sebab }));
+        this.catatKuotaDitahan(g.sebab);
+      } else this.kuotaDicatat = undefined;
+    }
     for (const kp of keputusan) {
       if (kp.aksi !== "mulai") continue;
       const sesi = this.k.idSesi();
@@ -551,6 +582,14 @@ export class SiklusDaemon {
       }
       this.mulai(kp.task, slot, sesi, kp.jenis);
     }
+  }
+
+  private kuotaDicatat?: string;
+  /** Log sekali per perubahan sebab (bukan tiap tick). */
+  private catatKuotaDitahan(sebab: string) {
+    if (this.kuotaDicatat === sebab) return;
+    this.kuotaDicatat = sebab;
+    this.catat({ kejadian: "kuota_menahan_sesi", sebab });
   }
 
   private mulai(kunci: string, slot: Slot, sesi: string, jenis: JenisSlot) {

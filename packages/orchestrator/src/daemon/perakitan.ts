@@ -24,17 +24,26 @@ import type { Peluncur } from "../peluncur.js";
 import { PenghitungHarian, SESI_PER_HARI_BAWAAN } from "../penjadwal/harian.js";
 import { KendaliJeda } from "../penjadwal/jeda.js";
 import {
+  type BacaanKuota,
+  BERKAS_KUOTA_BAWAAN,
+  bacaBerkasKuota,
+  PLAFON_KUOTA_BAWAAN,
+} from "../penjadwal/kuota.js";
+import {
   buatPeluncurSystemd,
   daftarkanPeluncurSystemd,
   JALUR_SPOOL_BAWAAN,
 } from "../penjadwal/peluncur-systemd.js";
-import { SLOT, type Slot } from "../penjadwal/slot.js";
+import { PenghitungProbe, PROBE_PER_HARI_BAWAAN } from "../penjadwal/probe.js";
+import { parseNamaUnit, SLOT, type Slot } from "../penjadwal/slot.js";
 import { gerbangSumberDaya, sumberSumberDayaLokal } from "../penjadwal/sumberdaya.js";
 import { PenghentiSesiSystemd, SumberUnitSystemd } from "../penjadwal/systemd.js";
 import { ServerPwa } from "../pwa/server.js";
 import type { SlotSandbox } from "../reviewer/sandbox.js";
+import { GerbangKuota } from "./gerbang-kuota.js";
 import { JALUR_JEMBATAN_BAWAAN, JembatanSlot } from "./jembatan.js";
 import { envGhDaemon, GalatDaemon, type SiapkanPerakitan } from "./masuk.js";
+import { pelaksanaProbe } from "./probe.js";
 import { alarmJournal, PenyediaPwaDaemon, sumberArahanDaemon, sumberTugasDaemon } from "./pwa.js";
 import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } from "./siklus.js";
 
@@ -112,6 +121,14 @@ export interface OpsiPerakitan {
   pabrikPeluncur?: PabrikPeluncur;
   /** Tes: penimpa konfigurasi siklus akhir (mis. sumber unit, Cairn palsu). */
   timpa?: Partial<KonfigSiklus>;
+  /** Berkas bacaan kuota egress (bawaan `/run/seneschal/kuota/7d.json`). */
+  berkasKuota?: string;
+  /** Tes: uid `seneschal-egress` pengganti (bawaan: dari passwd; user wajib ada). */
+  uidEgress?: number;
+  /** Tes: pembaca bacaan kuota pengganti (bawaan: `bacaBerkasKuota` atas `berkasKuota`). */
+  bacaKuota?: (sekarangMs: number) => BacaanKuota;
+  /** Tes: peluncur probe pengganti (bawaan: `buatPeluncurSystemd({slot: "plan", probe: true})`). */
+  peluncurProbe?: Peluncur;
 }
 
 export interface KonfigPerakitan {
@@ -127,13 +144,19 @@ export interface KonfigPerakitan {
   pwaUser: string;
   /** Opsional: jalur cgroup v2 persis unit PWA (A3), mis. `/system.slice/hermes-client.service`. */
   pwaCgroup?: string;
+  /** Plafon kuota mingguan (persen, 1..100): ≥ ini semua sesi dihentikan paksa; batas atas ambang UI. */
+  ambangMaks: number;
+  /** Anggaran probe kuota per hari (0..1000), terpisah dari `sesiPerHari`. */
+  probePerHari: number;
 }
 
 /**
  * Konfigurasi non-rahasia khusus perakitan (env drop-in root): `SENESCHAL_AKUN_GITHUB` (wajib),
  * `SENESCHAL_CAIRN_MC2` (`0`/`1`, bawaan 0), `SENESCHAL_SESI_PER_HARI` (0–10000, bawaan 20),
  * `SENESCHAL_WORKFLOW_CI` (opsional), `SENESCHAL_PWA_USER` (bawaan `hermes-pwa`), `SENESCHAL_PWA_CGROUP`
- * (opsional). Salah → `KONFIG_DAEMON_TIDAK_VALID`.
+ * (opsional), `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan, bulat 1..100, bawaan 80),
+ * `SENESCHAL_PROBE_PER_HARI` (anggaran probe, bulat 0..1000, bawaan 24; tak bisa diatur dari UI).
+ * Salah → `KONFIG_DAEMON_TIDAK_VALID`.
  */
 export function uraiKonfigPerakitan(
   env: Readonly<Record<string, string | undefined>>,
@@ -159,10 +182,20 @@ export function uraiKonfigPerakitan(
     (!/^\/[A-Za-z0-9@._/-]{1,512}$/.test(cg) || cg.split("/").some((c) => c === "." || c === ".."))
   )
     throw salah("SENESCHAL_PWA_CGROUP tidak valid");
+  const am = env.SENESCHAL_AMBANG_MINGGUAN_MAKS;
+  const ambangMaks = am === undefined ? PLAFON_KUOTA_BAWAAN : Number(am);
+  if (am !== undefined && !(/^[1-9][0-9]{0,2}$/.test(am) && ambangMaks <= 100))
+    throw salah("SENESCHAL_AMBANG_MINGGUAN_MAKS di luar 1..100");
+  const pp = env.SENESCHAL_PROBE_PER_HARI;
+  const probePerHari = pp === undefined ? PROBE_PER_HARI_BAWAAN : Number(pp);
+  if (pp !== undefined && !(/^(0|[1-9][0-9]{0,3})$/.test(pp) && probePerHari <= 1000))
+    throw salah("SENESCHAL_PROBE_PER_HARI di luar 0..1000");
   return {
     akunGithub,
     cairnMc2: mc2 === "1",
     sesiPerHari,
+    ambangMaks,
+    probePerHari,
     ...(w && { workflowCI: w }),
     pwaUser,
     ...(cg !== undefined && { pwaCgroup: cg }),
@@ -353,6 +386,10 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       throw new GalatDaemon("PERAKITAN_TIDAK_LENGKAP", "passwd tak terbaca");
     }
     const uidSlot = uidSlotDariPasswd(passwd);
+    // Penulis bacaan kuota yang dipercaya = user `seneschal-egress` (pemilik berkas 7d.json, diperiksa pembaca).
+    const uidEgress = o.uidEgress ?? petaUid(passwd).get("seneschal-egress");
+    if (uidEgress === undefined)
+      throw new GalatDaemon("PERAKITAN_TIDAK_LENGKAP", "user seneschal-egress tidak valid");
     // PWA (PR-3): dipasang hanya bila `/run/seneschal/pwa` ada (tmpfiles A2 dipasang setelah grup PWA ada,
     // prosedur m3); bila ada, user PWA WAJIB valid. Tanpa direktori: tanpa server PWA (daemon tetap terjeda).
     const dirPwa = o.dirPwa ?? JALUR_PWA_BAWAAN;
@@ -439,6 +476,54 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const kendali = new KendaliJeda(k.statusDir);
       const harian = new PenghitungHarian(k.statusDir, kp.sesiPerHari);
       const unit = new SumberUnitSystemd();
+      const penghenti = new PenghentiSesiSystemd();
+      // Gerbang kuota mingguan (ambang runtime + plafon root + probe). Bacaan = berkas egress (tepercaya).
+      const berkasKuota = o.berkasKuota ?? BERKAS_KUOTA_BAWAAN;
+      const baca =
+        o.bacaKuota ??
+        ((sekarangMs: number) =>
+          bacaBerkasKuota(berkasKuota, {
+            uidEgress,
+            gidDaemon: process.getgid?.() ?? -1,
+            sekarangMs,
+          }));
+      const peluncurProbe =
+        o.peluncurProbe ?? buatPeluncurSystemd({ slot: "plan", spool, probe: true });
+      const jumlahBerjalan = async () => {
+        const id = new Set((siklus?.berjalan() ?? []).map((p) => p.sesi));
+        try {
+          for (const n of await unit.daftarUnitAktif()) {
+            const u = parseNamaUnit(n);
+            if (u) id.add(u.id);
+          }
+        } catch {}
+        return id.size;
+      };
+      // Henti paksa tanpa menyentuh jeda manual (kuota tak pernah menyetel/menghapusnya): batalkan sesi proses
+      // ini lalu stop semua unit sesi (cgroup, P5). Penahan sesi baru = jeda ambang (`GerbangKuota`).
+      const hentikanSemua = async () => {
+        const dibatalkan = siklus?.batalkanSesi("semua") ?? 0;
+        const kena = (await unit.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
+        await Promise.allSettled(kena.map((u) => penghenti.hentikan(u.slot, u.id, true)));
+        return Math.max(dibatalkan, kena.length);
+      };
+      const gerbangKuota = new GerbangKuota({
+        baca,
+        jam: () => Date.now(),
+        plafon: kp.ambangMaks,
+        status,
+        anggaran: new PenghitungProbe(k.statusDir, kp.probePerHari),
+        probe: pelaksanaProbe({
+          peluncur: peluncurProbe,
+          dirLog,
+          cwd: cwdNetral,
+          idSesi: () => randomUUID(),
+          catat,
+        }),
+        jumlahBerjalan,
+        hentikanSemua,
+        catat,
+      });
       const konfig: KonfigSiklus = {
         repo: k.repo,
         project: k.project,
@@ -467,6 +552,7 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           perencana: giliran("perencana", "plan"),
         },
         peluncurSlot,
+        kuota: gerbangKuota,
         idSesi: () => randomUUID(),
         setelahSesi: (slot, sesi) => jembatan.cabut(slot, sesi),
         catat,
@@ -487,7 +573,8 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
                 kendali: konfig.kendali,
                 harian: konfig.harian,
                 unit: konfig.unit ?? unit,
-                penghenti: new PenghentiSesiSystemd(),
+                penghenti,
+                kuota: gerbangKuota,
                 // Alur daemon = sumber PR/head/putaran/kode (Cairn hanya punya `pr`/`head_sha` bila MC2
                 // aktif; tanpa ini task selesai tampil tanpa PR di PWA).
                 tugas: sumberTugasDaemon({

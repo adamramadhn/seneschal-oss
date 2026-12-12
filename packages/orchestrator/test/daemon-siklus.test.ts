@@ -7,19 +7,24 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   alarmJournal,
+  type BacaanKuota,
   bacaMaksHarian,
+  GalatKuota,
+  GerbangKuota,
   JEDA_LAJU_MAKS_MS,
   KendaliJeda,
   KlienCairnHttp,
   type KlienGitHub,
   type KlienGitHubAntrean,
   type KonfigSiklus,
+  type KuotaSiklus,
   kartuSpec,
   klienApproval,
   konfigGit,
   mirrorGit,
   PeluncurLokal,
   PenghitungHarian,
+  PenghitungProbe,
   PenyediaPwaDaemon,
   ruangLokal,
   ServerPwa,
@@ -163,6 +168,8 @@ async function dunia(
     peluncurSlot?: (slot: Slot) => Apa;
     /** W3 #111: pembungkus ruang lokal (mis. jalur sesi + headPasca seperti produksi). */
     ruang?: (asli: KonfigSiklus["ruang"]) => KonfigSiklus["ruang"];
+    /** Gerbang kuota mingguan (produksi: `GerbangKuota`); tanpa = tanpa gerbang. */
+    kuota?: KuotaSiklus;
   } = {},
 ) {
   const akar = dirBaru();
@@ -261,6 +268,7 @@ async function dunia(
       ? o.ruang(ruangLokal(join(akar, "spool"), k))
       : ruangLokal(join(akar, "spool"), k),
     ...(o.peluncurSlot && { peluncurSlot: o.peluncurSlot }),
+    ...(o.kuota && { kuota: o.kuota }),
     sesi: {
       pekerja: {
         ...dasar,
@@ -1093,5 +1101,229 @@ describe("PWA v3 arahan → perencana → Cairn (ujung ke ujung)", () => {
       await srv.henti();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("kuota mingguan di siklus (fail-closed, ambang, plafon): gerbang sebelum sesi baru", () => {
+  /** Gerbang nyata di atas bacaan tiruan; `siklus` diisi sesudah dunia dibuat (gerbang butuh siklus untuk henti paksa). */
+  function gerbangUji(o: { plafon?: number; probe?: () => void; probeMaks?: number } = {}) {
+    const dirProbe = mkdtempSync(join(tmpdir(), "seneschal-kuota-"));
+    const ref: { siklus?: SiklusDaemon; status?: StatusDaemon } = {};
+    // Jam gerbang terpisah (cache baca 60 dtk): tes memajukannya, bacaan memakai jam yang sama.
+    const st = { bacaan: null as BacaanKuota | null, probe: 0, t: Date.now() };
+    const baru = (persen: number): BacaanKuota => ({
+      utilisasi: persen / 100,
+      resetsAt: Math.floor(Date.now() / 1000) + 3 * 86_400,
+      status: "allowed",
+      dibaca: st.t,
+    });
+    const anggaran = new PenghitungProbe(dirProbe, o.probeMaks ?? 24);
+    const statusDb = StatusDaemon.memori();
+    const g = new GerbangKuota({
+      baca: () => {
+        if (!st.bacaan) throw new GalatKuota("akses", "belum ada");
+        return st.bacaan;
+      },
+      jam: () => st.t,
+      plafon: o.plafon ?? 80,
+      status: statusDb,
+      anggaran,
+      ...(o.probe && {
+        probe: async () => {
+          st.probe++;
+          o.probe?.();
+        },
+      }),
+      jumlahBerjalan: async () => ref.siklus?.berjalan().length ?? 0,
+      hentikanSemua: async () => ref.siklus?.batalkanSesi("semua") ?? 0,
+    });
+    return {
+      g,
+      st,
+      ref,
+      statusDb,
+      anggaran,
+      baru,
+      set: (persen: number) => {
+        st.bacaan = baru(persen);
+      },
+      maju: (ms: number) => {
+        st.t += ms;
+      },
+      bersih: () => rmSync(dirProbe, { recursive: true, force: true }),
+    };
+  }
+  /** Peluncur yang menahan sesi sampai `lepas()` atau abort (henti paksa). */
+  function peluncurTahan() {
+    let selesai: () => void = () => {};
+    const t = {
+      /** Melepas sesi yang ditahan (juga bila peluncur belum dipanggil: persiapan basis masih berjalan). */
+      lepas: () => {
+        t.bebas = true;
+        selesai();
+      },
+      bebas: false,
+      abort: 0,
+      panggilan: 0,
+    };
+    const p = {
+      jalankan: async (s: Apa) => {
+        // Hanya panggilan PERTAMA yang ditahan; giliran lanjutan langsung selesai.
+        if (t.panggilan++ > 0) return { jenis: "keluar", kode: 0, sinyal: null };
+        if (!t.bebas)
+          await new Promise<void>((ok) => {
+            selesai = ok;
+            s.sinyal?.addEventListener(
+              "abort",
+              () => {
+                t.abort++;
+                ok();
+              },
+              { once: true },
+            );
+          });
+        return s.sinyal?.aborted
+          ? { jenis: "dibatalkan" }
+          : { jenis: "keluar", kode: 0, sinyal: null };
+      },
+    };
+    return { p, t };
+  }
+
+  it("tak ada bacaan → tak ada sesi baru, jatah harian TIDAK terpakai; `lanjut` pemilik tak melewati gerbang", async () => {
+    const k = gerbangUji();
+    const d = await dunia({ kuota: k.g });
+    k.ref.siklus = d.s;
+    d.status.mulaiAlur("T-91", REPO);
+    d.kendali.lanjut();
+    d.kendali.lanjut(); // lanjut berulang: hanya menghapus jeda manual
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(d.s.berjalan()).toEqual([]);
+    expect(d.harian.periksa()).toEqual({ boleh: true, sisa: 50 });
+    expect(d.log).toContainEqual({ kejadian: "kuota_menahan_sesi", sebab: "KUOTA_TAK_TERBACA" });
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
+    k.bersih();
+  });
+
+  it("bacaan segar di bawah ambang → sesi dimulai dan memakai TEPAT satu jatah harian", async () => {
+    const k = gerbangUji();
+    k.set(20);
+    const d = await dunia({ kuota: k.g });
+    k.ref.siklus = d.s;
+    d.status.mulaiAlur("T-91", REPO);
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai")).toHaveLength(1);
+    expect(d.harian.periksa()).toEqual({ boleh: true, sisa: 49 });
+    k.bersih();
+  });
+
+  it("probe (bacaan basi): satu probe, sesi mulai; anggaran probe turun 1, SESI_PER_HARI hanya karena sesi", async () => {
+    const k = gerbangUji({
+      probe: () => {
+        k.st.bacaan = k.baru(30);
+      },
+    });
+    k.st.bacaan = { ...k.baru(30), dibaca: k.st.t - 120_000 };
+    const d = await dunia({ kuota: k.g });
+    k.ref.siklus = d.s;
+    d.status.mulaiAlur("T-91", REPO);
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(k.st.probe).toBe(1);
+    expect(k.anggaran.sisa()).toBe(23);
+    expect(d.harian.periksa()).toEqual({ boleh: true, sisa: 49 });
+    k.bersih();
+  });
+
+  it("di atas ambang: sesi baru ditahan KUOTA_AMBANG tanpa jatah harian dan tanpa menyentuh jeda manual; sesi berjalan SELESAI sendiri", async () => {
+    const k = gerbangUji();
+    k.set(20);
+    const { p, t } = peluncurTahan();
+    const d = await dunia({ kuota: k.g, peluncurPekerja: p });
+    k.ref.siklus = d.s;
+    const induk = await d.siapTask(); // perencana jalan (gerbang terbuka), lalu alur pekerja `induk` siap
+    const sisa0 = (d.harian.periksa() as { sisa: number }).sisa;
+    await d.s.langkah();
+    expect(d.s.berjalan().map((x) => x.kunci)).toEqual([induk]);
+    d.status.mulaiAlur("T-92", REPO); // kandidat kedua (akan ditahan)
+    const jedaSebelum = JSON.stringify(d.kendali.baca());
+    // kuota melewati ambang (60) tetapi di bawah plafon (80) selagi sesi berjalan
+    k.maju(61_000);
+    k.set(65);
+    await d.s.langkah();
+    await d.s.langkah();
+    expect(d.s.berjalan().map((x) => x.kunci)).toEqual([induk]); // tidak dihentikan
+    expect(d.log.filter((x) => x.kejadian === "sesi_dibatalkan")).toEqual([]);
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai" && x.kunci === "T-92")).toEqual([]);
+    expect(d.log).toContainEqual({ kejadian: "kuota_menahan_sesi", sebab: "KUOTA_AMBANG" });
+    expect((d.harian.periksa() as { sisa: number }).sisa).toBe(sisa0 - 1); // hanya sesi `induk`
+    expect(JSON.stringify(d.kendali.baca())).toBe(jedaSebelum); // jeda manual tak disentuh
+    t.lepas(); // sesi selesai sendiri
+    await d.s.tunggu();
+    expect(d.s.berjalan()).toEqual([]);
+    const sisa1 = (d.harian.periksa() as { sisa: number }).sisa;
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai" && x.kunci === "T-92")).toEqual([]);
+    expect((d.harian.periksa() as { sisa: number }).sisa).toBe(sisa1); // ditahan: jatah tak terpakai
+    k.bersih();
+  });
+
+  it("plafon: utilisasi ≥ plafon menghentikan paksa sesi berjalan + audit; jeda manual tak berubah; tak dijadwalkan ulang", async () => {
+    const k = gerbangUji({ plafon: 80 });
+    k.set(20);
+    const { p } = peluncurTahan();
+    const d = await dunia({ kuota: k.g, peluncurPekerja: p });
+    k.ref.siklus = d.s;
+    const induk = await d.siapTask();
+    await d.s.langkah();
+    expect(d.s.berjalan().map((x) => x.kunci)).toEqual([induk]);
+    const mulaiSebelum = d.log.filter((x) => x.kejadian === "sesi_mulai").length;
+    k.maju(61_000);
+    k.set(85);
+    await d.s.langkah(); // pantau → henti paksa
+    await d.s.tunggu();
+    expect(d.log).toContainEqual({ kejadian: "sesi_dibatalkan", target: "semua", jumlah: 1 });
+    expect(d.s.berjalan()).toEqual([]);
+    expect(k.statusDb.daftarAuditKuota(10).map((a) => [a.kejadian, a.jumlah])).toEqual(
+      expect.arrayContaining([["henti_plafon", 1]]),
+    );
+    expect(d.kendali.baca()).toEqual({ terjeda: false }); // quota tak pernah menyetel jeda manual
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai")).toHaveLength(mulaiSebelum); // ditahan (AMBANG)
+    k.bersih();
+  });
+
+  it("galat gerbang (mis. DB) → sesi baru ditahan KUOTA_TAK_TERBACA, bukan lolos", async () => {
+    const d = await dunia({
+      kuota: {
+        pantau: async () => {},
+        gerbangMulai: async () => {
+          throw new Error("rusak");
+        },
+      },
+    });
+    d.status.mulaiAlur("T-91", REPO);
+    await d.s.langkah();
+    expect(d.s.berjalan()).toEqual([]);
+    expect(d.log).toContainEqual({ kejadian: "kuota_menahan_sesi", sebab: "KUOTA_TAK_TERBACA" });
+  });
+
+  it("gerbang hanya dipanggil bila ada sesi yang akan dimulai (probe tak dihabiskan percuma)", async () => {
+    let n = 0;
+    const d = await dunia({
+      kuota: {
+        pantau: async () => {},
+        gerbangMulai: async () => {
+          n++;
+          return { boleh: true as const };
+        },
+      },
+    });
+    await d.s.langkah(); // tanpa antrean
+    expect(n).toBe(0);
   });
 });

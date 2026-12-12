@@ -433,6 +433,8 @@ describe("W1 #112 untuk PWA (#113): ServerPwa + PemeriksaPeerHelper sungguhan (s
         hentiPaksa: tolak,
         arahan: tolak,
         arahanDaftar: tolak,
+        kuota: tolak,
+        aturAmbang: tolak,
       },
     });
     await server.mulai();

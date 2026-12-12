@@ -23,6 +23,8 @@ import {
   opsiKonfigGit,
   type Peluncur,
   PenghitungHarian,
+  PenghitungProbe,
+  PROMPT_PROBE,
   peluncurProduksi,
   perakitanProduksi,
   periksaPerakitan,
@@ -43,6 +45,16 @@ const SLOT = ["p1", "p2", "rev", "plan"] as const;
 const UUID = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
 const kode = (k: string) => expect.objectContaining({ kode: k });
 const UID_PWA = 3100;
+
+/** Bacaan kuota segar di bawah ambang untuk tes yang memulai sesi (tanpa berkas egress/probe nyata). */
+const KUOTA_UJI = {
+  bacaKuota: () => ({
+    utilisasi: 0.1,
+    resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+    status: "allowed",
+    dibaca: Date.now(),
+  }),
+};
 
 /** Spool + direktori unit lengkap seperti sesudah MS2; `kurang` = jalur relatif yang TIDAK dibuat. */
 function lingkungan(kurang: string[] = []) {
@@ -68,11 +80,14 @@ function lingkungan(kurang: string[] = []) {
           `seneschal-agent-${s}:x:${2101 + i}:${2101 + i}::/nonexistent:/usr/sbin/nologin\n`,
       )
       .join("") +
-      (kurang.includes("passwd/pwa") ? "" : `hermes-pwa:x:${UID_PWA}:${UID_PWA}::/x:/bin/false\n`),
+      (kurang.includes("passwd/pwa") ? "" : `hermes-pwa:x:${UID_PWA}:${UID_PWA}::/x:/bin/false\n`) +
+      (kurang.includes("passwd/egress")
+        ? ""
+        : "seneschal-egress:x:2200:2200::/nonexistent:/usr/sbin/nologin\n"),
   );
   const dirPwa = join(akar, "pwa");
   if (!kurang.includes("pwa")) mkdirSync(dirPwa);
-  return { akar, spool, dirUnit, dirJembatan, dirPwa, passwd };
+  return { akar, spool, dirUnit, dirJembatan, dirPwa, passwd, ...KUOTA_UJI };
 }
 
 describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertutup", () => {
@@ -82,6 +97,8 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
       cairnMc2: false,
       sesiPerHari: 20,
       pwaUser: "hermes-pwa",
+      ambangMaks: 80,
+      probePerHari: 24,
     });
     expect(
       uraiKonfigPerakitan({
@@ -99,7 +116,23 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
       workflowCI: "ci.yml",
       pwaUser: "pwa_x",
       pwaCgroup: "/system.slice/hermes-client.service",
+      ambangMaks: 80,
+      probePerHari: 24,
     });
+    expect(
+      uraiKonfigPerakitan({
+        SENESCHAL_AKUN_GITHUB: "a",
+        SENESCHAL_AMBANG_MINGGUAN_MAKS: "100",
+        SENESCHAL_PROBE_PER_HARI: "0",
+      }),
+    ).toMatchObject({ ambangMaks: 100, probePerHari: 0 });
+    expect(
+      uraiKonfigPerakitan({
+        SENESCHAL_AKUN_GITHUB: "a",
+        SENESCHAL_AMBANG_MINGGUAN_MAKS: "1",
+        SENESCHAL_PROBE_PER_HARI: "1000",
+      }),
+    ).toMatchObject({ ambangMaks: 1, probePerHari: 1000 });
     for (const env of [
       {},
       { SENESCHAL_AKUN_GITHUB: "-salah" },
@@ -110,6 +143,15 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
       { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_USER: "Root:x" },
       { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_CGROUP: "/system.slice/../x" },
       { SENESCHAL_AKUN_GITHUB: "a", SENESCHAL_PWA_CGROUP: "relatif" },
+      // Plafon kuota 1..100 bulat kanonis; anggaran probe 0..1000 bulat kanonis.
+      ...["0", "101", "-1", "08", "80.5", "1e2", "abc", " 80", ""].map((v) => ({
+        SENESCHAL_AKUN_GITHUB: "a",
+        SENESCHAL_AMBANG_MINGGUAN_MAKS: v,
+      })),
+      ...["1001", "-1", "024", "2.5", "1e3", "x", " 5", ""].map((v) => ({
+        SENESCHAL_AKUN_GITHUB: "a",
+        SENESCHAL_PROBE_PER_HARI: v,
+      })),
     ])
       expect(() => uraiKonfigPerakitan(env)).toThrow(kode("KONFIG_DAEMON_TIDAK_VALID"));
   });
@@ -356,6 +398,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       ["--status-dir", status],
       a.io,
       perakitanProduksi({
+        ...KUOTA_UJI,
         spool: l.spool,
         dirUnit: l.dirUnit,
         dirJembatan: l.dirJembatan,
@@ -440,6 +483,101 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     } finally {
       st.tutup();
     }
+  });
+
+  it("kuota: berkas egress nyata dibaca (pemilik/grup/mode); bacaan basi → SATU probe lewat peluncur probe slot plan, lalu sesi mulai; pemilik salah → ditahan", async () => {
+    const uid = process.getuid?.() as number;
+    for (const uidEgress of [uid, uid + 1]) {
+      const l = lingkungan();
+      const status = dirSementara();
+      const berkas = join(l.akar, `7d-${uidEgress}.json`);
+      const tulisBacaan = (umurMs: number) => {
+        writeFileSync(
+          berkas,
+          JSON.stringify({
+            versi: 1,
+            utilisasi: 0.2,
+            resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+            status: "allowed",
+            dibaca: Date.now() - umurMs,
+          }),
+        );
+        chmodSync(berkas, 0o640);
+      };
+      tulisBacaan(180_000); // basi: wajib probe
+      const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+      const kred = {
+        github: "RAHASIA-gh-0123456789",
+        cairnAgent: "RAHASIA-ag-0123456789",
+        cairnSystem: "RAHASIA-sy-0123456789",
+      };
+      const st = await bukaStatusDaemon({ dir: status });
+      const probe: { argumen: readonly string[]; stdin: string }[] = [];
+      const catatan: Apa[] = [];
+      try {
+        st.mulaiAlur("T-5", "adamramadhn/seneschal");
+        new PenghitungHarian(status, 7).reset();
+        new KendaliJeda(status).lanjut();
+        const r = await perakitanProduksi({
+          ...l,
+          uidEgress,
+          berkasKuota: berkas,
+          bacaKuota: undefined,
+          peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+          peluncurProbe: {
+            jalankan: async (s) => {
+              probe.push({ argumen: s.argumen, stdin: s.stdin });
+              tulisBacaan(500); // egress menulis bacaan segar setelah probe
+              return { jenis: "keluar", kode: 0, sinyal: null };
+            },
+          },
+          timpa: {
+            unit: { daftarUnitAktif: async () => [] },
+            kirimCairn: (async () => []) as Apa,
+            catat: (x) => void catatan.push(x),
+          },
+        })(k, kred, { env: ENV, catat: () => {} })(st).then((x) => x);
+        await r.siklus.langkah();
+        await (r.siklus as Apa).tunggu();
+        const mulai = catatan.filter((x) => x.kejadian === "sesi_mulai");
+        if (uidEgress === uid) {
+          expect(probe).toHaveLength(1);
+          expect(probe[0]?.stdin).toBe(PROMPT_PROBE);
+          expect(probe[0]?.argumen).toEqual([
+            "--session-id",
+            expect.stringMatching(/^[0-9a-f-]{36}$/),
+          ]);
+          expect(mulai).toHaveLength(1);
+          expect(new PenghitungProbe(status, 24).sisa()).toBe(23);
+          expect(readdirSync(join(status, "log")).filter((n) => n.startsWith("probe-"))).toEqual(
+            [],
+          );
+        } else {
+          // Pemilik berkas ≠ uid egress: ditolak, probe pun tak menolong → sesi baru ditahan.
+          expect(mulai).toEqual([]);
+          expect(catatan).toContainEqual({
+            kejadian: "kuota_menahan_sesi",
+            sebab: "KUOTA_TAK_TERBACA",
+          });
+          expect(new PenghitungHarian(status, 7).intip()).toEqual({ boleh: true, sisa: 7 });
+        }
+      } finally {
+        st.tutup();
+      }
+    }
+  });
+
+  it("user seneschal-egress wajib ada di passwd (penulis bacaan kuota): tanpa itu PERAKITAN_TIDAK_LENGKAP", async () => {
+    const l = lingkungan(["passwd/egress"]);
+    const status = dirSementara();
+    const a = io({ ...ENV, CREDENTIALS_DIRECTORY: dirKredensial() });
+    expect(
+      await jalankanDaemonCli(["--status-dir", status], a.io, perakitanProduksi(l), {
+        proses: prosesPalsu,
+        awalanKredensial: "/",
+      }),
+    ).toBe(1);
+    expect(a.log.at(-1)).toMatchObject({ kode_galat: "PERAKITAN_TIDAK_LENGKAP" });
   });
 
   it("PWA (PR-3): socket <dirPwa>/pwa.sock 0660, uid PWA dari passwd; henti_paksa slot = jeda tercatat lalu batalkan", async () => {

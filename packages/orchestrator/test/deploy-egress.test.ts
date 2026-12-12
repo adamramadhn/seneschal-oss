@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net, { type Server } from "node:net";
@@ -11,6 +11,13 @@ interface Hulu {
   host?: string;
   socketPath?: string;
   ca?: string | Buffer;
+}
+interface BacaanEgress {
+  versi: number;
+  utilisasi: number;
+  resetsAt: number;
+  status: string | null;
+  dibaca: number;
 }
 interface Egress {
   BETA_OAUTH: string;
@@ -25,8 +32,21 @@ interface Egress {
     catat?: (x: unknown) => void;
     bersama?: { byte: number; besar?: number };
     ujiIzinkanPipelining?: boolean;
+    kuota?: { masuk(h: Record<string, unknown>, dibacaMs: number): void };
   }): http.RequestListener;
   aturServer(srv: http.Server, terimaMs?: number): http.Server;
+  bacaKuota7d(h: Record<string, unknown>, dibacaMs: number): BacaanEgress | null;
+  tulisBacaanKuota(path: string, b: BacaanEgress): void;
+  PenulisKuota: new (o: {
+    path: string;
+    catat?: (x: unknown) => void;
+    jedaMs?: number;
+    tulis?: (path: string, b: BacaanEgress) => void;
+    jam?: () => number;
+  }) => {
+    masuk(h: Record<string, unknown>, dibacaMs: number): void;
+    kuras(): void;
+  };
   buatServer(h: http.RequestListener, b?: Record<string, number>): http.Server;
   alasanStrukturDitolak(buf: Buffer, wadah: number, dalam: number, nilai?: number): string | null;
   BATAS_BAWAAN: Record<string, number>;
@@ -1260,4 +1280,197 @@ describe("egress: regresi W1 banjir koneksi header setengah jadi (proses anak, h
     // p2 menjawab HTTP (502: hulu tiruan sengaja tak ada), bukan ECONNREFUSED/ECONNRESET.
     expect(typeof h.p2).toBe("number");
   }, 120_000);
+});
+
+describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daemon)", () => {
+  const U = "anthropic-ratelimit-unified-7d-utilization";
+  const R = "anthropic-ratelimit-unified-7d-reset";
+  const S = "anthropic-ratelimit-unified-7d-status";
+  const RESET = 1_797_000_000;
+  const T = 1_790_000_000_000;
+  const sah = { [U]: "0.71", [R]: String(RESET), [S]: "allowed" };
+
+  describe("bacaKuota7d: parsing header", () => {
+    it("sah: pecahan tetap pecahan (bukan persen), reset epoch detik, status enum, dibaca = jam egress", () => {
+      expect(E.bacaKuota7d(sah, T)).toEqual({
+        versi: 1,
+        utilisasi: 0.71,
+        resetsAt: RESET,
+        status: "allowed",
+        dibaca: T,
+      });
+      for (const u of ["0", "1", "0.0", "1.5", "0.123456789", "1.0"])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T)?.utilisasi, u).toBe(Number(u));
+      expect(E.bacaKuota7d({ ...sah, [S]: "allowed_warning" }, T)?.status).toBe("allowed_warning");
+    });
+    it("header hilang (salah satu dari utilisasi/reset) → null; status hilang saja → tetap sah dengan status null", () => {
+      expect(E.bacaKuota7d({}, T)).toBeNull();
+      expect(E.bacaKuota7d({ [U]: "0.5" }, T)).toBeNull();
+      expect(E.bacaKuota7d({ [R]: String(RESET) }, T)).toBeNull();
+      expect(E.bacaKuota7d({ [U]: "0.5", [R]: String(RESET) }, T)?.status).toBeNull();
+    });
+    it("cacat → null: persen, eksponen, tanda, spasi, daftar, di luar 0..1.5, reset non-bulat/tak waras", () => {
+      for (const u of [
+        "71%",
+        "0.7e1",
+        "-0.1",
+        "1.6",
+        "2",
+        "10",
+        ".5",
+        "0.",
+        "0.71, 0.72",
+        " 0.71",
+        "0.71 ",
+        "NaN",
+        "Infinity",
+        "",
+        "0x1",
+        "0.1234567891",
+      ])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T), `utilisasi ${JSON.stringify(u)}`).toBeNull();
+      for (const r of [
+        "abc",
+        "1e9",
+        "1797000000.5",
+        "123",
+        "-1797000000",
+        "1500000000",
+        "99999999999",
+        "01797000000",
+        "",
+        "1797000000, 1797000001",
+      ])
+        expect(E.bacaKuota7d({ ...sah, [R]: r }, T), `reset ${JSON.stringify(r)}`).toBeNull();
+      // Header bukan string (mis. larik dari klien lain) ditolak; status cacat hanya menjadi null.
+      expect(E.bacaKuota7d({ ...sah, [U]: ["0.5"] }, T)).toBeNull();
+      expect(E.bacaKuota7d({ ...sah, [S]: "Allowed;x" }, T)?.status).toBeNull();
+      expect(E.bacaKuota7d(sah, 0)).toBeNull();
+      expect(E.bacaKuota7d(sah, 1.5)).toBeNull();
+    });
+  });
+
+  describe("PenulisKuota: tulis atomik, tanpa menimpa, tahan gagal", () => {
+    const berkas = () => {
+      const d = join(tmp.akar, `kuota${n++}`);
+      mkdirSync(d);
+      return { d, path: join(d, "7d.json") };
+    };
+    it("tulis atomik: isi persis, mode 0640, tanpa sisa .tmp", () => {
+      const { d, path } = berkas();
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+        versi: 1,
+        utilisasi: 0.71,
+        resetsAt: RESET,
+        status: "allowed",
+        dibaca: T,
+      });
+      expect(statSync(path).mode & 0o7777).toBe(0o640);
+      expect(readdirSync(d)).toEqual(["7d.json"]);
+    });
+    it("jawaban TANPA header sah (hilang atau cacat) tak menimpa bacaan terakhir yang baik", () => {
+      const { path } = berkas();
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      const awal = readFileSync(path, "utf8");
+      w.masuk({}, T + 1000);
+      w.masuk({ [U]: "99", [R]: String(RESET) }, T + 2000);
+      w.masuk({ [U]: "0.9" }, T + 3000);
+      expect(readFileSync(path, "utf8")).toBe(awal);
+      w.masuk({ ...sah, [U]: "0.8" }, T + 4000);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+        utilisasi: 0.8,
+        dibaca: T + 4000,
+      });
+    });
+    it("gagal tulis tak melempar; satu baris log tanpa nilai/header", () => {
+      const log: unknown[] = [];
+      const w = new E.PenulisKuota({
+        path: join(tmp.akar, "tidak-ada", "7d.json"),
+        jedaMs: 0,
+        catat: (x) => log.push(x),
+      });
+      expect(() => w.masuk(sah, T)).not.toThrow();
+      expect(log).toEqual([{ kuota_tulis: "gagal", errno: "ENOENT" }]);
+      expect(JSON.stringify(log)).not.toContain("0.71");
+      // tulis yang melempar apa pun (bukan errno) juga ditelan
+      const w2 = new E.PenulisKuota({
+        path: "/x/7d.json",
+        jedaMs: 0,
+        tulis: () => {
+          throw new Error("rahasia-0.71");
+        },
+        catat: (x) => log.push(x),
+      });
+      expect(() => w2.masuk(sah, T)).not.toThrow();
+      expect(JSON.stringify(log)).not.toContain("rahasia");
+    });
+    it("throttle ≤ 1 tulis/jeda dan yang TERBARU menang (bacaan di tengah jeda menggantikan yang tertunda)", async () => {
+      const ditulis: BacaanEgress[] = [];
+      let kini = 1000;
+      const w = new E.PenulisKuota({
+        path: "/x/7d.json",
+        jedaMs: 40,
+        jam: () => kini,
+        tulis: (_p, b) => void ditulis.push(b),
+      });
+      w.masuk({ ...sah, [U]: "0.10" }, T + 1);
+      expect(ditulis.map((b) => b.utilisasi)).toEqual([0.1]); // pertama: segera
+      kini += 5;
+      w.masuk({ ...sah, [U]: "0.20" }, T + 2);
+      kini += 5;
+      w.masuk({ ...sah, [U]: "0.30" }, T + 3);
+      expect(ditulis).toHaveLength(1); // tertahan
+      await new Promise((r) => setTimeout(r, 120));
+      expect(ditulis.map((b) => b.utilisasi)).toEqual([0.1, 0.3]); // hanya yang terbaru, sekali
+    });
+  });
+
+  describe("handler: bacaan dicatat dari jawaban hulu nyata (HTTPS tiruan)", () => {
+    it("jawaban ber-header → bacaan dengan jam egress saat header tiba; jawaban berikut tanpa header tak menimpa; header tetap diteruskan ke sesi", async () => {
+      const d = join(tmp.akar, `kuota${n++}`);
+      mkdirSync(d);
+      const path = join(d, "7d.json");
+      const log: unknown[] = [];
+      const w = new E.PenulisKuota({ path, jedaMs: 0, catat: (x) => log.push(x) });
+      let ke = 0;
+      const h = await hulu((_req, res) => {
+        res.writeHead(200, ke++ === 0 ? { "content-type": "text/event-stream", ...sah } : {});
+        res.end("x");
+      });
+      const p = await proxy({ hulu: { socketPath: h.path, ca: CA }, kuota: w });
+      const sebelum = Date.now();
+      const r1 = await minta(p.path, sesi());
+      const sesudah = Date.now();
+      expect(r1.headers[U]).toBe("0.71");
+      const b = JSON.parse(readFileSync(path, "utf8"));
+      expect(b).toMatchObject({ versi: 1, utilisasi: 0.71, resetsAt: RESET, status: "allowed" });
+      expect(b.dibaca).toBeGreaterThanOrEqual(sebelum);
+      expect(b.dibaca).toBeLessThanOrEqual(sesudah);
+      const awal = readFileSync(path, "utf8");
+      const r2 = await minta(p.path, sesi());
+      expect(r2.status).toBe(200);
+      expect(readFileSync(path, "utf8")).toBe(awal);
+      expect(JSON.stringify([log, p.log])).not.toContain(TOKEN);
+    });
+    it("penulis yang melempar tak memutus proxy: jawaban tetap 200", async () => {
+      const h = await hulu((_req, res) => {
+        res.writeHead(200, sah);
+        res.end("ok");
+      });
+      const p = await proxy({
+        hulu: { socketPath: h.path, ca: CA },
+        kuota: {
+          masuk: () => {
+            throw new Error("gagal");
+          },
+        },
+      });
+      const r = await minta(p.path, sesi());
+      expect(r.status).toBe(200);
+      expect(r.body).toBe("ok");
+    });
+  });
 });

@@ -364,7 +364,12 @@ describe("m5b: pasang.sh", () => {
     // Token OAuth hanya dibaca untuk header; yang dicetak hanya angka utilisasi.
     expect(t).not.toMatch(/print\([^)]*token/);
     // S4: ambang = argumen ke-4 (bawaan 40), divalidasi 0..100 dan dicetak; tak pernah dari env root.
-    expect(skrip).not.toContain("AMBANG_MINGGUAN");
+    // Gerbang m6 = cadangan SEKALI untuk pemilik (pemakaian Claude pribadinya), BUKAN ambang runtime daemon:
+    // runtime memakai `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon) + ambang di DB, yang ditulis tahap m5 ke
+    // 20-konfig.conf. Maka m6 sengaja TIDAK membaca kunci itu; tahap m5 yang menuliskannya.
+    expect(tahap("m6")).not.toContain("AMBANG_MINGGUAN");
+    expect(tahap("m6")).not.toContain("PROBE_PER_HARI");
+    expect(tahap("m5")).toContain("AMBANG_MINGGUAN_MAKS PROBE_PER_HARI");
     expect(t).toContain("ambang=${4:-40}");
     const val = t.slice(t.indexOf("  ambang=${4:-40}"), t.indexOf('  echo "ambang cadangan'));
     for (const [v, ok] of [
@@ -915,6 +920,8 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       ...WAJIB,
       "SESI_PER_HARI=0",
       "PWA_CGROUP=/system.slice/hermes-client.service",
+      "AMBANG_MINGGUAN_MAKS=90",
+      "PROBE_PER_HARI=12",
     );
     expect(r.out).toBe(
       [
@@ -925,9 +932,16 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
         'Environment="SENESCHAL_AKUN_GITHUB=seneschal-bot"',
         'Environment="SENESCHAL_SESI_PER_HARI=0"',
         'Environment="SENESCHAL_PWA_CGROUP=/system.slice/hermes-client.service"',
+        'Environment="SENESCHAL_AMBANG_MINGGUAN_MAKS=90"',
+        'Environment="SENESCHAL_PROBE_PER_HARI=12"',
         "",
       ].join("\n"),
     );
+  });
+  it("instalasi yang ada tanpa kunci kuota: drop-in tak memuatnya (bawaan daemon 80 / 24 berlaku)", () => {
+    const r = sh('urai_konfig_m5 "$@" && isi_konfig_m5 T1 abc', ...WAJIB);
+    expect(r.out).not.toContain("AMBANG_MINGGUAN_MAKS");
+    expect(r.out).not.toContain("PROBE_PER_HARI");
   });
   it("struktur argumen: wajib, kunci tak dikenal/ganda/kosong, bukan KUNCI=NILAI → GAGAL", () => {
     expect(urai(...WAJIB).out).toBe("OK\n");
@@ -961,6 +975,11 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
     ],
     ["CAIRN_MC2", ["0", "1", "2", "01", "true"]],
     ["SESI_PER_HARI", ["0", "20", "10000", "10001", "007", "99999", "-1", "1e3"]],
+    [
+      "AMBANG_MINGGUAN_MAKS",
+      ["1", "80", "100", "101", "0", "08", "-1", "1e2", "80.5", "1000", "99999", "abc", "8 0"],
+    ],
+    ["PROBE_PER_HARI", ["0", "24", "1000", "1001", "024", "-1", "1e3", "2.5", "99999", "x"]],
     ["WORKFLOW_CI", ["ci.yml", "a", ".ci", "a/b", "c".repeat(100), "c".repeat(101)]],
     ["PWA_USER", ["hermes-pwa", "_x", "Hermes", "1abc", "a".repeat(32), "a".repeat(33)]],
     [

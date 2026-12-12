@@ -55,7 +55,20 @@ export interface KonfigPeluncurSystemd {
   pollMs?: number;
   /** Jam (ms) untuk batas waktu; disuntik tes. */
   jam?: () => number;
+  /**
+   * Peluncur PROBE kuota (hanya slot `plan`): parameter.json berjenis `probe` dengan model/effort/giliran terkunci
+   * (`MODEL_PROBE`/`EFFORT_PROBE`), prompt wajib persis `PROMPT_PROBE`, dan sesudah giliran pohon sesi diakhiri
+   * (`masuk/akhir` + start sekali lagi). Daemon tak menentukan prompt/model/flag; yang berlaku = wrapper root.
+   */
+  probe?: true;
 }
+
+/** Model/effort/prompt probe kuota. HARUS sama dengan `deploy/lib/sesi-lib.mjs` (dijaga tes); wrapper root menegakkan. */
+export const MODEL_PROBE = "haiku";
+export const EFFORT_PROBE = "low";
+export const PROMPT_PROBE = "Reply with the single word: ok";
+/** Jenis berkas parameter untuk probe (bukan `JenisSlot`: tak pernah dijadwalkan sebagai sesi kerja). */
+export const JENIS_PROBE = "probe";
 
 interface ParameterGiliran {
   model: string;
@@ -94,6 +107,14 @@ function urai(argv: readonly string[]): ParameterGiliran {
     }
   }
   return { model, effort: effort as string, sesi, baru: baru !== undefined, skema };
+}
+
+/** argv probe: hanya `--session-id <uuid>`; model/effort/flag lain tetap (`MODEL_PROBE`, wrapper root). */
+function uraiProbe(argv: readonly string[]): ParameterGiliran {
+  const sesi = argv.length === 2 && argv[0] === "--session-id" ? argv[1] : undefined;
+  if (typeof sesi !== "string" || !RE_UUID.test(sesi))
+    throw new GalatPenjadwal("KONFIG_TIDAK_VALID", "argv probe tidak valid");
+  return { model: MODEL_PROBE, effort: EFFORT_PROBE, sesi, baru: true };
 }
 
 /**
@@ -243,7 +264,10 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
   const sumberUnit = new SumberUnitSystemd(kueri);
   const pollMs = k.pollMs ?? 500;
   const jam = k.jam ?? Date.now;
-  const jenis = JENIS_SLOT[slot];
+  const probe = k.probe === true;
+  if (probe && slot !== "plan")
+    throw new GalatPenjadwal("KONFIG_TIDAK_VALID", "probe hanya di slot plan");
+  const jenis: string = probe ? JENIS_PROBE : JENIS_SLOT[slot];
   /** Giliran per sesi (wrapper hanya membedakan 1 = baru, > 1 = resume). */
   const giliran = new Map<string, number>();
   const catatGiliran = (sesi: string, n: number) => {
@@ -278,13 +302,29 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
     return aktif(unit);
   };
 
+  /**
+   * Akhiri pohon sesi probe (README: "daemon mengakhiri sesi dengan menulis `masuk/akhir` lalu `start` sekali
+   * lagi": wrapper keluar 0, pasca menghapus pohon). Best effort: gagal tak mengubah hasil probe (sisa pohon
+   * disapu rekonsiliasi M5a3, dan kuota slot membatasinya).
+   */
+  const akhiriPohon = async (unit: string, masuk: string, tenggangMs: number) => {
+    try {
+      tulis(masuk, "akhir", "");
+      const r = await job(["--no-ask-password", "start", "--", unit]);
+      if (r.kode === null) return void (await hentiDanTunggu(unit, tenggangMs));
+      const akhir = jam() + 60_000;
+      while ((await aktif(unit)) && jam() < akhir) await tidur(pollMs);
+    } catch {}
+  };
+
   async function jalankan(s: SpesifikasiProses): Promise<HasilProses> {
     let p: ParameterGiliran;
     let unit: string;
     try {
-      p = urai(s.argumen);
+      p = probe ? uraiProbe(s.argumen) : urai(s.argumen);
       unit = namaUnitSesi(slot, p.sesi);
       if (jenis === "pekerja" && p.skema !== undefined) throw new Error("skema pekerja");
+      if (probe && s.stdin !== PROMPT_PROBE) throw new Error("prompt probe");
     } catch {
       return { jenis: "spawn_gagal", alasan: "ARGUMEN_TIDAK_VALID" };
     }
@@ -367,6 +407,7 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
       const baris = st.split("\n").filter((l) => l.trim() !== "");
       // Tepat satu baris status baru per giliran; tak ada/lebih = gagal-tertutup.
       const h = baris.length === 1 ? hasilDariStatus(baris[0] as string) : hasilDariStatus("");
+      if (probe) await akhiriPohon(unit, join(spool, "sesi", p.sesi, "masuk"), s.tenggangMs);
       return isi.length > MAKS_STREAM_GILIRAN
         ? {
             jenis: "keluar",

@@ -2,12 +2,15 @@ import { chmodSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   alarmJournal,
+  GalatKuota,
   GalatOpPwa,
+  GerbangKuota,
   jawabanSah,
   KendaliJeda,
   MAKS_PERMINTAAN_BARU,
   type OpsiPenyediaPwa,
   PenghitungHarian,
+  PenghitungProbe,
   PenyediaPwaDaemon,
   type Slot,
   StatusDaemon,
@@ -653,5 +656,102 @@ describe("sumberArahanDaemon (v3)", () => {
       new PenyediaPwaDaemon(w.opsi).arahan({ teks: "x", kunci: K(1) }),
     ).rejects.toThrow();
     await expect(new PenyediaPwaDaemon(w.opsi).arahanDaftar()).rejects.toThrow();
+  });
+});
+
+describe("PenyediaPwaDaemon v4: kuota + atur_ambang", () => {
+  const T0 = Date.UTC(2026, 11, 7, 1, 2, 3, 456);
+  function dunia4(o: { plafon?: number; persen?: number } = {}) {
+    const w = dunia();
+    const status = StatusDaemon.memori(() => T0);
+    const gerbang = new GerbangKuota({
+      baca: () => {
+        if (o.persen === undefined) throw new GalatKuota("akses", "x");
+        return {
+          utilisasi: o.persen / 100,
+          resetsAt: Math.floor(T0 / 1000) + 3 * 86_400,
+          status: "allowed",
+          dibaca: T0 - 2000,
+        };
+      },
+      jam: () => T0,
+      plafon: o.plafon ?? 80,
+      status,
+      anggaran: new PenghitungProbe(w.d, 24, () => new Date(T0)),
+      jumlahBerjalan: async () => 0,
+      hentikanSemua: async () => 0,
+    });
+    const p = new PenyediaPwaDaemon({ ...w.opsi, kuota: gerbang });
+    return { ...w, p, gerbang, status };
+  }
+
+  it("kuota: ringkasan lolos validasi kontrak v4; jedaManual dari KendaliJeda (independen dari kuota)", async () => {
+    const w = dunia4({ persen: 71.34 });
+    const k = await w.p.kuota();
+    expect(jawabanSah("kuota", k, 4)).toBe(true);
+    expect(k).toEqual({
+      terbaca: true,
+      utilisasiPersen: 71.3,
+      resetsAt: new Date((Math.floor(T0 / 1000) + 3 * 86_400) * 1000).toISOString(),
+      umurBacaanMs: 2000,
+      ambang: 60,
+      ambangTersimpan: 60,
+      plafon: 80,
+      status: "ambang",
+      jedaManual: true, // instalasi baru tanpa jeda.json = terjeda
+      probeSisaHariIni: 24,
+      probeMaksHarian: 24,
+    });
+    w.kendali.lanjut();
+    expect((await w.p.kuota()).jedaManual).toBe(false);
+    // `lanjut` hanya menghapus jeda manual: status kuota tetap `ambang`.
+    expect((await w.p.kuota()).status).toBe("ambang");
+  });
+
+  it("tak terbaca → terbaca:false, status tak_terbaca (nilai null bila belum pernah ada bacaan)", async () => {
+    const w = dunia4({});
+    const k = await w.p.kuota();
+    expect(jawabanSah("kuota", k, 4)).toBe(true);
+    expect(k).toMatchObject({
+      terbaca: false,
+      status: "tak_terbaca",
+      utilisasiPersen: null,
+      resetsAt: null,
+      umurBacaanMs: null,
+    });
+  });
+
+  it("atur_ambang: tersimpan + audit (lama, baru, uid peer); jawaban = keadaan baru; jeda manual tak disentuh", async () => {
+    const w = dunia4({ persen: 10 });
+    const jeda = JSON.stringify(w.kendali.baca());
+    const k = await w.p.aturAmbang(75, { uid: 4242 });
+    expect(jawabanSah("atur_ambang", k, 4)).toBe(true);
+    expect(k).toMatchObject({ ambang: 75, ambangTersimpan: 75, plafon: 80, status: "normal" });
+    expect(w.status.ambangKuota()).toBe(75);
+    expect(w.status.daftarAuditKuota(5)).toEqual([
+      expect.objectContaining({ kejadian: "ambang_diubah", lama: 60, baru: 75, peerUid: 4242 }),
+    ]);
+    expect(JSON.stringify(w.kendali.baca())).toBe(jeda);
+  });
+
+  it("di atas plafon root → GalatOpPwa AMBANG_DI_ATAS_PLAFON, tanpa menulis apa pun; batas plafon sah", async () => {
+    const w = dunia4({ plafon: 80, persen: 10 });
+    for (const x of [81, 100])
+      await expect(w.p.aturAmbang(x, { uid: 1 })).rejects.toEqual(
+        new GalatOpPwa("AMBANG_DI_ATAS_PLAFON"),
+      );
+    expect(w.status.ambangKuota()).toBe(60);
+    expect(w.status.daftarAuditKuota(5)).toEqual([]);
+    await w.p.aturAmbang(80, { uid: 1 });
+    expect(w.status.ambangKuota()).toBe(80);
+    // nilai tak waras yang lolos parser (bug pemanggil) tetap ditolak penyedia
+    for (const x of [0, -1, 1.5, Number.NaN])
+      await expect(w.p.aturAmbang(x, { uid: 1 })).rejects.toBeInstanceOf(Error);
+  });
+
+  it("tanpa sumber kuota → melempar (server menjawab GAGAL_INTERNAL), bukan jawaban palsu", async () => {
+    const w = dunia();
+    await expect(w.p.kuota()).rejects.toBeInstanceOf(Error);
+    await expect(w.p.aturAmbang(50, { uid: 1 })).rejects.toBeInstanceOf(Error);
   });
 });

@@ -1,0 +1,338 @@
+import {
+  type BacaanKuota,
+  GAGAL_BERUNTUN_MAKS,
+  GalatKuota,
+  persenKuota,
+  UMUR_MAKS_MS,
+  UMUR_SEGAR_MS,
+} from "../penjadwal/kuota.js";
+import type { PenghitungProbe } from "../penjadwal/probe.js";
+import type { KejadianAuditKuota, StatusDaemon } from "./status.js";
+
+/**
+ * Gerbang kuota mingguan runtime (ambang + plafon). Sumber data = bacaan header 7 hari yang ditulis proxy egress
+ * (`penjadwal/kuota.ts`), tak pernah stdout sesi. Gagal-tertutup: tanpa bacaan segar tak ada sesi BARU, dan tak
+ * ada kunci manual: `lanjut` pemilik hanya menghapus jeda manual (`penjadwal/jeda.ts`, yang TIDAK pernah
+ * disentuh modul ini) dan tak melewati gerbang ini.
+ *
+ * - `normal`: bacaan terbaca dan utilisasi < ambang efektif.
+ * - `ambang`: utilisasi ≥ ambang efektif (min(tersimpan, plafon)): sesi BARU ditahan, yang berjalan boleh selesai.
+ *   Dilepas hanya oleh bacaan yang `dibaca`-nya SESUDAH `resetsAt` yang dicatat saat masuk dan menunjukkan
+ *   utilisasi < ambang. Selama ditahan dan sebelum `resetsAt` TIDAK ada probe (hemat kuota).
+ * - `tak_terbaca`: 3 percobaan beruntun gagal memperoleh bacaan segar, atau bacaan terakhir yang baik > 5 menit,
+ *   atau isi berkas tak sah, atau belum pernah ada bacaan.
+ * - Plafon: utilisasi ≥ plafon (root) → semua sesi berjalan dihentikan paksa + audit.
+ */
+export type StatusKuota = "normal" | "ambang" | "tak_terbaca";
+export type SebabTahanKuota = "KUOTA_AMBANG" | "KUOTA_TAK_TERBACA";
+export type HasilGerbangKuota = { boleh: true } | { boleh: false; sebab: SebabTahanKuota };
+
+/**
+ * Saklar tafsiran: ambang DINAIKKAN pemilik di atas utilisasi segar → jeda ambang langsung dilepas (sebab
+ * `ambang_diubah`), dan probe boleh sebelum `resetsAt` bila bacaan terakhir sudah di bawah ambang baru. Satu-satunya
+ * tempat logikanya: `lepasBilaAmbangDinaikkan` dan `bolehProbeSebelumReset`; `false` mematikan keduanya
+ * (jeda ambang baru lepas lewat reset jendela).
+ */
+export const LEPAS_BILA_AMBANG_DINAIKKAN = true;
+
+export interface RingkasanKuota {
+  terbaca: boolean;
+  utilisasiPersen: number | null;
+  resetsAt: string | null;
+  umurBacaanMs: number | null;
+  ambang: number;
+  ambangTersimpan: number;
+  plafon: number;
+  status: StatusKuota;
+  probeSisaHariIni: number;
+  probeMaksHarian: number;
+}
+
+export interface OpsiGerbangKuota {
+  /** Baca berkas bacaan (lempar `GalatKuota`); `sekarangMs` untuk batas masa depan. */
+  baca: (sekarangMs: number) => BacaanKuota;
+  jam: () => number;
+  /** Plafon root (1..100). */
+  plafon: number;
+  status: Pick<StatusDaemon, "ambangKuota" | "aturAmbangKuota" | "catatAuditKuota">;
+  anggaran: Pick<PenghitungProbe, "catatProbe" | "sisa" | "maks">;
+  /** Luncurkan SATU probe dan tunggu selesai (keluarannya tak dipakai). Tanpa = tak ada probe. */
+  probe?: () => Promise<void>;
+  /** Jumlah sesi yang sedang berjalan (proses ini + unit systemd). */
+  jumlahBerjalan: () => Promise<number>;
+  /** Henti paksa semua sesi (jalur `henti_paksa`: batalkan sesi proses ini + stop unit); kembalian = jumlah. */
+  hentikanSemua: () => Promise<number>;
+  catat?: (k: Record<string, unknown>) => void;
+}
+
+export class GerbangKuota {
+  private terbaik: BacaanKuota | null = null;
+  private bacaTerakhirMs = Number.NEGATIVE_INFINITY;
+  private gagal = 0;
+  private bentukBuruk = false;
+  private jedaAmbang: { resetsAtS: number; ambangMasuk: number } | null = null;
+  private takTerbacaDicatat = false;
+  private sedangProbe = false;
+  private sedangHenti = false;
+
+  constructor(private readonly o: OpsiGerbangKuota) {}
+
+  /** Plafon root (1..100). */
+  get plafon(): number {
+    return this.o.plafon;
+  }
+
+  private catat(k: Record<string, unknown>): void {
+    try {
+      this.o.catat?.(k);
+    } catch {}
+  }
+
+  /** Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang. */
+  private audit(
+    kejadian: KejadianAuditKuota,
+    d: { lama?: number; baru?: number; utilisasi?: number; jumlah?: number; sebab?: string },
+  ): void {
+    this.catat({ kejadian: `kuota_${kejadian}`, ...d });
+    try {
+      this.o.status.catatAuditKuota({ kejadian, ...d });
+    } catch {
+      this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
+    }
+  }
+
+  ambangTersimpan(): number {
+    return this.o.status.ambangKuota();
+  }
+
+  /** Ambang efektif = min(tersimpan, plafon): root menurunkan plafon di bawah nilai tersimpan → plafon berlaku. */
+  ambangEfektif(): number {
+    return Math.min(this.ambangTersimpan(), this.o.plafon);
+  }
+
+  /** `true` = galat baca (sudah dihitung gagal). Cache 60 dtk kecuali `paksa`. */
+  private baca(now: number, paksa = false): "dilewati" | "ok" | "galat" {
+    if (!paksa && now - this.bacaTerakhirMs < UMUR_SEGAR_MS) return "dilewati";
+    this.bacaTerakhirMs = now;
+    try {
+      const b = this.o.baca(now);
+      this.bentukBuruk = false;
+      // Hanya bacaan yang LEBIH BARU memulihkan hitungan gagal; yang sama/lebih lama tak mengubah bacaan terbaik.
+      if (!this.terbaik || b.dibaca > this.terbaik.dibaca) {
+        this.terbaik = b;
+        this.gagal = 0;
+      }
+      return "ok";
+    } catch (e) {
+      this.gagal++;
+      if (!(e instanceof GalatKuota) || e.jenis === "bentuk") this.bentukBuruk = true;
+      return "galat";
+    }
+  }
+
+  private takTerbacaMentah(now: number): boolean {
+    return (
+      this.bentukBuruk ||
+      this.gagal >= GAGAL_BERUNTUN_MAKS ||
+      this.terbaik === null ||
+      now - this.terbaik.dibaca > UMUR_MAKS_MS
+    );
+  }
+
+  private segar(now: number): boolean {
+    return this.terbaik !== null && !this.bentukBuruk && now - this.terbaik.dibaca <= UMUR_SEGAR_MS;
+  }
+
+  private sebelumReset(now: number): boolean {
+    return this.jedaAmbang !== null && now < this.jedaAmbang.resetsAtS * 1000;
+  }
+
+  private statusDari(now: number): StatusKuota {
+    if (this.sebelumReset(now)) return "ambang";
+    if (this.takTerbacaMentah(now)) return "tak_terbaca";
+    if (this.jedaAmbang) return "ambang";
+    // Belum diterapkan siklus (bacaan baru tiba): tampilkan keadaan yang AKAN berlaku, bukan "normal" yang basi.
+    const b = this.terbaik;
+    return b && persenKuota(b.utilisasi) >= this.ambangEfektif() ? "ambang" : "normal";
+  }
+
+  private lepasAmbang(sebab: string, persen: number, ambang: number): void {
+    this.jedaAmbang = null;
+    this.audit("keluar_ambang", { utilisasi: persen, baru: ambang, sebab });
+  }
+
+  /**
+   * TAFSIRAN YANG PERLU DIKONFIRMASI pemilik (saklar `LEPAS_BILA_AMBANG_DINAIKKAN`): ambang dinaikkan di atas
+   * utilisasi SEGAR → jeda ambang dilepas seketika (sebab `ambang_diubah`) tanpa menunggu `resetsAt`.
+   */
+  private lepasBilaAmbangDinaikkan(now: number): void {
+    if (!LEPAS_BILA_AMBANG_DINAIKKAN || !this.jedaAmbang || !this.terbaik) return;
+    if (!this.segar(now) || this.takTerbacaMentah(now)) return;
+    const persen = persenKuota(this.terbaik.utilisasi);
+    const ambang = this.ambangEfektif();
+    // Hanya bila ambang BENAR-BENAR dinaikkan sejak masuk (bacaan lebih rendah tanpa perubahan ambang bukan alasan).
+    if (ambang > this.jedaAmbang.ambangMasuk && persen < ambang)
+      this.lepasAmbang("ambang_diubah", persen, ambang);
+  }
+
+  /**
+   * Bagian saklar yang sama: sebelum `resetsAt` utilisasi hanya naik, jadi tanpa perubahan ambang tak ada gunanya
+   * probe. Bila bacaan terakhir sudah DI BAWAH ambang (efektif) sekarang, jeda mungkin basi → probe diizinkan.
+   */
+  private bolehProbeSebelumReset(): boolean {
+    if (!LEPAS_BILA_AMBANG_DINAIKKAN || !this.terbaik || !this.jedaAmbang) return false;
+    const ambang = this.ambangEfektif();
+    return ambang > this.jedaAmbang.ambangMasuk && persenKuota(this.terbaik.utilisasi) < ambang;
+  }
+
+  /** Terapkan keadaan dari bacaan terbaik: audit tak-terbaca, plafon (henti paksa), masuk/keluar jeda ambang. */
+  private async terapkan(now: number): Promise<void> {
+    const takTerbaca = !this.sebelumReset(now) && this.takTerbacaMentah(now);
+    if (takTerbaca !== this.takTerbacaDicatat) {
+      this.takTerbacaDicatat = takTerbaca;
+      this.audit(takTerbaca ? "tak_terbaca_masuk" : "tak_terbaca_keluar", {
+        sebab: takTerbaca ? this.sebabTakTerbaca(now) : "pulih",
+      });
+    }
+    const b = this.terbaik;
+    if (!b || this.takTerbacaMentah(now)) return;
+    const persen = persenKuota(b.utilisasi);
+    const ambang = this.ambangEfektif();
+    if (persen >= this.o.plafon) await this.hentiPlafon(persen);
+    if (this.jedaAmbang === null) {
+      if (persen >= ambang) {
+        this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
+        this.audit("masuk_ambang", { utilisasi: persen, baru: ambang });
+      }
+      return;
+    }
+    const resetMs = this.jedaAmbang.resetsAtS * 1000;
+    if (b.dibaca > resetMs) {
+      // Bacaan SESUDAH resetsAt yang dicatat saat masuk: satu-satunya jalan lepas (selain saklar ambang).
+      if (persen < ambang) this.lepasAmbang("reset", persen, ambang);
+      else if (b.resetsAt > this.jedaAmbang.resetsAtS)
+        this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
+    } else {
+      this.lepasBilaAmbangDinaikkan(now);
+    }
+  }
+
+  private sebabTakTerbaca(now: number): string {
+    if (this.bentukBuruk) return "bentuk";
+    if (this.gagal >= GAGAL_BERUNTUN_MAKS) return "gagal_beruntun";
+    if (this.terbaik === null) return "belum_ada";
+    return now - this.terbaik.dibaca > UMUR_MAKS_MS ? "basi" : "tak_diketahui";
+  }
+
+  private async hentiPlafon(persen: number): Promise<void> {
+    if (this.sedangHenti) return;
+    this.sedangHenti = true;
+    try {
+      const n = await this.o.jumlahBerjalan();
+      if (n < 1) return;
+      const dihenti = await this.o.hentikanSemua();
+      this.audit("henti_plafon", {
+        utilisasi: persen,
+        baru: this.o.plafon,
+        jumlah: Math.max(n, dihenti),
+      });
+    } catch {
+      this.catat({ kejadian: "kuota_henti_plafon_gagal" });
+    } finally {
+      this.sedangHenti = false;
+    }
+  }
+
+  /**
+   * Pantau berkala (tiap langkah siklus; cache 60 dtk, TANPA probe): terapkan plafon pada sesi yang berjalan,
+   * perbarui status, lepas jeda ambang bila syaratnya terpenuhi.
+   */
+  async pantau(): Promise<void> {
+    const now = this.o.jam();
+    this.baca(now);
+    await this.terapkan(now);
+  }
+
+  /**
+   * Gerbang SEBELUM memulai sesi baru (pekerja/reviewer/perencana): wajib bacaan ≤ 60 dtk. Tak segar → baca ulang
+   * berkas; masih tak segar → SATU probe (anggaran terpisah, bukan `SESI_PER_HARI`) lalu baca ulang. Probe tanpa
+   * bacaan lebih baru = percobaan gagal. Sebelum `resetsAt` saat jeda ambang: tanpa probe.
+   */
+  async gerbangMulai(): Promise<HasilGerbangKuota> {
+    let now = this.o.jam();
+    this.baca(now);
+    await this.terapkan(now);
+    if (!this.segar(now)) {
+      this.baca(now, true);
+      await this.terapkan(now);
+    }
+    if (!this.segar(now) && !(this.sebelumReset(now) && !this.bolehProbeSebelumReset())) {
+      await this.cobaProbe();
+      now = this.o.jam();
+      await this.terapkan(now);
+    }
+    if (this.jedaAmbang !== null) return { boleh: false, sebab: "KUOTA_AMBANG" };
+    if (this.takTerbacaMentah(now) || !this.segar(now))
+      return { boleh: false, sebab: "KUOTA_TAK_TERBACA" };
+    return { boleh: true };
+  }
+
+  private async cobaProbe(): Promise<void> {
+    const probe = this.o.probe;
+    if (!probe || this.sedangProbe) return;
+    // Anggaran dicatat SEBELUM peluncuran; habis/rusak → tak ada probe (bacaan menua → tak terbaca).
+    if (!this.o.anggaran.catatProbe()) {
+      this.catat({ kejadian: "kuota_probe_ditolak", sebab: "anggaran_habis" });
+      return;
+    }
+    this.sedangProbe = true;
+    const sebelum = this.terbaik?.dibaca ?? 0;
+    try {
+      await probe();
+    } catch {
+      this.catat({ kejadian: "kuota_probe_galat" });
+    } finally {
+      this.sedangProbe = false;
+    }
+    const hasil = this.baca(this.o.jam(), true);
+    const lebihBaru = this.terbaik !== null && this.terbaik.dibaca > sebelum;
+    // Galat baca sudah dihitung `baca`; baca sah tetapi tak lebih baru = percobaan gagal tersendiri.
+    if (hasil === "ok" && !lebihBaru) this.gagal++;
+    this.catat({ kejadian: "kuota_probe", lebihBaru });
+  }
+
+  /**
+   * Atur ambang tersimpan (`atur_ambang` PWA v4): 1..plafon, audit di DB (lama, baru, uid peer) dalam satu
+   * transaksi. Lalu evaluasi ulang segera: dinaikkan di atas utilisasi segar → lepas jeda ambang (saklar);
+   * diturunkan di bawah utilisasi → masuk jeda ambang.
+   */
+  async aturAmbang(baru: number, peerUid: number | null): Promise<RingkasanKuota> {
+    const r = this.o.status.aturAmbangKuota({ baru, plafon: this.o.plafon, peerUid });
+    if (r.lama !== r.baru)
+      this.catat({ kejadian: "kuota_ambang_diubah", lama: r.lama, baru: r.baru, uid: peerUid });
+    const now = this.o.jam();
+    this.baca(now);
+    await this.terapkan(now);
+    return this.ringkasan();
+  }
+
+  /** Ringkasan untuk PWA v4 `kuota` (membaca berkas paling sering sekali per 60 dtk; tanpa probe). */
+  ringkasan(): RingkasanKuota {
+    const now = this.o.jam();
+    this.baca(now);
+    const b = this.terbaik;
+    const status = this.statusDari(now);
+    return {
+      terbaca: status !== "tak_terbaca",
+      utilisasiPersen: b ? persenKuota(b.utilisasi) : null,
+      resetsAt: b ? new Date(b.resetsAt * 1000).toISOString() : null,
+      umurBacaanMs: b ? Math.max(0, now - b.dibaca) : null,
+      ambang: this.ambangEfektif(),
+      ambangTersimpan: this.ambangTersimpan(),
+      plafon: this.o.plafon,
+      status,
+      probeSisaHariIni: this.o.anggaran.sisa(),
+      probeMaksHarian: this.o.anggaran.maks,
+    };
+  }
+}

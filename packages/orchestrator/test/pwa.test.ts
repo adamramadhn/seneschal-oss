@@ -8,6 +8,7 @@ import {
   GalatKonfigPwa,
   GalatOpPwa,
   type InfoPeer,
+  type KuotaPwa,
   type PemeriksaPeer,
   type PenyediaPwa,
   ServerPwa,
@@ -28,6 +29,20 @@ const status = (o: Partial<StatusPwa> = {}): StatusPwa => ({
   ],
   anomaliSlot: false,
   waktu: WAKTU,
+  ...o,
+});
+const kuota = (o: Partial<KuotaPwa> = {}): KuotaPwa => ({
+  terbaca: true,
+  utilisasiPersen: 42.5,
+  resetsAt: "2026-12-14T09:00:00.000Z",
+  umurBacaanMs: 1500,
+  ambang: 60,
+  ambangTersimpan: 60,
+  plafon: 80,
+  status: "normal",
+  jedaManual: true,
+  probeSisaHariIni: 24,
+  probeMaksHarian: 24,
   ...o,
 });
 const tugas = (o: Partial<TugasPwa> = {}): TugasPwa => ({
@@ -85,6 +100,11 @@ function penyediaPalsu(ubah: Partial<PenyediaPwa> = {}) {
     arahanDaftar: async () => ({
       arahan: [{ id: "P-1", status: "baru", kode: null, dibuat: WAKTU, task: null }],
     }),
+    kuota: async () => kuota(),
+    aturAmbang: async (a, peer) => {
+      log.push(`ambang:${a}:${peer.uid}`);
+      return kuota({ ambang: a, ambangTersimpan: a });
+    },
     ...ubah,
   };
   return { p, log };
@@ -244,7 +264,7 @@ describe("ServerPwa: kontrak", () => {
         v2("tugas", "t2") +
         v2("jeda", "k2") +
         v2("nggak_ada", "x2") +
-        `${JSON.stringify({ v: 4, id: "x3", op: "status" })}\n`,
+        `${JSON.stringify({ v: 5, id: "x3", op: "status" })}\n`,
     );
     const [a, b, c, d, e] = await k.baris(5);
     expect(a).toEqual({ v: 2, id: "s2", ok: true, hasil: status() });
@@ -301,7 +321,7 @@ describe("ServerPwa: kontrak", () => {
     ["larik", "[1]\n", null, "PROTOKOL_TIDAK_VALID"],
     [
       "versi lain",
-      `${JSON.stringify({ v: 4, id: "x", op: "status" })}\n`,
+      `${JSON.stringify({ v: 5, id: "x", op: "status" })}\n`,
       "x",
       "VERSI_TIDAK_DIDUKUNG",
     ],
@@ -854,6 +874,148 @@ describe("ServerPwa: v3 arahan", () => {
       k.kirim(v3("arahan", "a", { arg: { teks: "x", kunci: KUNCI } }) + v3("arahan_daftar", "d"));
       const g = (await k.baris(2)).map((x) => x.galat ?? "ok");
       expect(g).toContain("JAWABAN_TIDAK_VALID");
+    }
+  });
+});
+
+describe("ServerPwa: v4 kuota (op baca) dan atur_ambang (op tulis, laju + antrean kendali)", () => {
+  const v4 = (op: string, id: string, extra: Record<string, unknown> = {}) =>
+    `${JSON.stringify({ v: 4, id, op, ...extra })}\n`;
+
+  it("kuota (v4) diteruskan apa adanya; v1-v3 tetap OP_TIDAK_DIKENAL (perilaku daemon lama)", async () => {
+    const { socketPath } = await siap();
+    const k = klien(socketPath);
+    k.kirim(v4("kuota", "q"));
+    expect(await k.baris(1)).toEqual([{ v: 4, id: "q", ok: true, hasil: kuota() }]);
+    for (const v of [1, 2, 3]) {
+      k.kirim(`${JSON.stringify({ v, id: `o${v}`, op: "kuota" })}\n`);
+      k.kirim(`${JSON.stringify({ v, id: `p${v}`, op: "atur_ambang", arg: { ambang: 50 } })}\n`);
+    }
+    expect((await k.baris(6)).map((x) => [x.v, x.galat])).toEqual([
+      [1, "OP_TIDAK_DIKENAL"],
+      [1, "OP_TIDAK_DIKENAL"],
+      [2, "OP_TIDAK_DIKENAL"],
+      [2, "OP_TIDAK_DIKENAL"],
+      [3, "OP_TIDAK_DIKENAL"],
+      [3, "OP_TIDAK_DIKENAL"],
+    ]);
+  });
+
+  it("atur_ambang: penyedia menerima ambang + uid peer terverifikasi; jawaban = keadaan kuota sesudah perubahan", async () => {
+    const { socketPath, log } = await siap();
+    const k = klien(socketPath);
+    k.kirim(v4("atur_ambang", "a", { arg: { ambang: 70 } }));
+    expect(await k.baris(1)).toEqual([
+      { v: 4, id: "a", ok: true, hasil: kuota({ ambang: 70, ambangTersimpan: 70 }) },
+    ]);
+    expect(log).toEqual([`ambang:70:${UID_PWA}`]);
+  });
+
+  it("argumen tak sah ditolak ARG_TIDAK_VALID TANPA memanggil penyedia", async () => {
+    const { socketPath, log } = await siap({ batas: { lajuBurst: 100 } });
+    const k = klien(socketPath);
+    const salah: unknown[] = [
+      undefined,
+      {},
+      { ambang: "60" },
+      { ambang: 60.5 },
+      { ambang: 0 },
+      { ambang: 101 },
+      { ambang: -1 },
+      { ambang: null },
+      { ambang: true },
+      { ambang: 60, x: 1 },
+      [60],
+      60,
+    ];
+    for (const [i, arg] of salah.entries())
+      k.kirim(v4("atur_ambang", `s${i}`, arg === undefined ? {} : { arg }));
+    k.kirim(v4("kuota", "kq", { arg: {} }));
+    const j = await k.baris(salah.length + 1);
+    expect(j.map((x) => x.galat)).toEqual(Array(salah.length + 1).fill("ARG_TIDAK_VALID"));
+    expect(log).toEqual([]);
+  });
+
+  it("di atas plafon root → AMBANG_DI_ATAS_PLAFON (kode bertipe, v4); galat lain penyedia → GAGAL_INTERNAL", async () => {
+    const catat: Record<string, unknown>[] = [];
+    let mode: "plafon" | "gagal" = "plafon";
+    const { p } = penyediaPalsu({
+      aturAmbang: async () => {
+        throw mode === "plafon" ? new GalatOpPwa("AMBANG_DI_ATAS_PLAFON") : new Error("db");
+      },
+    });
+    const { socketPath } = await siap({ penyedia: p, catat: (x) => catat.push(x) });
+    const k = klien(socketPath);
+    k.kirim(v4("atur_ambang", "a", { arg: { ambang: 90 } }));
+    expect(await k.baris(1)).toEqual([
+      { v: 4, id: "a", ok: false, galat: "AMBANG_DI_ATAS_PLAFON" },
+    ]);
+    mode = "gagal";
+    k.kirim(v4("atur_ambang", "b", { arg: { ambang: 90 } }));
+    expect(await k.baris(1)).toEqual([{ v: 4, id: "b", ok: false, galat: "GAGAL_INTERNAL" }]);
+    expect(
+      catat.filter((x) => x.kejadian === "kendali_hasil").map((x) => [x.op, x.ambang, x.hasil]),
+    ).toEqual([
+      ["atur_ambang", 90, "ambang_di_atas_plafon"],
+      ["atur_ambang", 90, "gagal"],
+    ]);
+  });
+
+  it("laju seperti op kendali (bucket kendali, burst bawaan 5); baca `kuota` tak terkena laju kendali", async () => {
+    const { socketPath } = await siap({ jam: () => 0 });
+    const k = klien(socketPath);
+    for (let i = 0; i < 7; i++) k.kirim(v4("atur_ambang", `a${i}`, { arg: { ambang: 50 + i } }));
+    k.kirim(v4("kuota", "q"));
+    const j = await k.baris(8);
+    expect(j.slice(0, 5).every((x) => x.ok)).toBe(true);
+    expect(j.slice(5, 7).map((x) => x.galat)).toEqual(["LAJU_TERLAMPAUI", "LAJU_TERLAMPAUI"]);
+    expect(j[7]).toMatchObject({ id: "q", ok: true });
+  });
+
+  it("atur_ambang diserialkan dengan kendali lain (antrean kendali yang sama): tak berjalan selagi henti_paksa belum selesai", async () => {
+    let lepas: () => void = () => {};
+    const urutan: string[] = [];
+    const { p } = penyediaPalsu({
+      hentiPaksa: () =>
+        new Promise((ok) => {
+          lepas = () => ok(status());
+        }),
+      aturAmbang: async (a) => {
+        urutan.push(`ambang:${a}`);
+        return kuota();
+      },
+    });
+    const { socketPath } = await siap({ penyedia: p });
+    const k = klien(socketPath);
+    k.kirim(v4("henti_paksa", "h", { arg: { slot: "p1" } }));
+    await new Promise((r) => setTimeout(r, 50));
+    k.kirim(v4("atur_ambang", "a", { arg: { ambang: 55 } }));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(urutan).toEqual([]);
+    lepas();
+    const j = await k.baris(2);
+    expect(j.map((x) => x.id).sort()).toEqual(["a", "h"]);
+    expect(urutan).toEqual(["ambang:55"]);
+  });
+
+  it("jawaban penyedia tak sah (ambang ≠ min(tersimpan, plafon), kunci tambahan, status/terbaca bertentangan) → JAWABAN_TIDAK_VALID", async () => {
+    for (const salah of [
+      kuota({ ambang: 61 }),
+      { ...kuota(), rahasia: 1 },
+      kuota({ terbaca: false }),
+      kuota({ utilisasiPersen: 71.25 }),
+      kuota({ probeSisaHariIni: 25 }),
+    ]) {
+      const { p } = penyediaPalsu({ kuota: async () => salah as never });
+      const { socketPath } = await siap({ penyedia: p });
+      const k = klien(socketPath);
+      k.kirim(v4("kuota", "q"));
+      expect((await k.baris(1))[0]).toEqual({
+        v: 4,
+        id: "q",
+        ok: false,
+        galat: "JAWABAN_TIDAK_VALID",
+      });
     }
   });
 });

@@ -14,8 +14,10 @@ import {
   GalatSesi,
   isiMcpSesi,
   JALUR,
+  JENIS_PROBE,
   MAKS,
   mountDi,
+  PROMPT_PROBE,
   pohonSesi,
   rencanaBersih,
   validasiParameter,
@@ -95,6 +97,13 @@ export function siapkan(slot, id, o) {
   if (mcp !== isiMcpSesi(slot, pohon, true) && mcp !== isiMcpSesi(slot, pohon, false)) {
     throw new GalatSesi("MCP_TIDAK_VALID");
   }
+  // Probe kuota: prompt WAJIB persis konstanta root (daemon hanya menyalinnya ke masuk/; yang berlaku = kode ini).
+  if (
+    param.jenis === JENIS_PROBE &&
+    bacaBerkas(`${pohon.siap}/prompt.txt`, MAKS.prompt, "PROMPT_TIDAK_VALID").toString("utf8") !==
+      PROMPT_PROBE
+  )
+    throw new GalatSesi("PROMPT_TIDAK_VALID");
   periksaBindRo(o.mountinfo, pohon);
   bersihkanConfig(pohon.config);
   return {

@@ -6,15 +6,18 @@
 # (src/daemon/masuk.ts) + uraiKonfigPerakitan (src/daemon/perakitan.ts); validasi definitif tetap dijalankan
 # dengan kode dist/ yang akan dipasang (m5), ini lapis awal + penjaga isi drop-in (tanpa spasi/kutip/%/newline).
 # Wajib: REPO, PROJECT, AKUN_GITHUB. Opsional: CAIRN_MC2 (0/1), SESI_PER_HARI (0..10000), WORKFLOW_CI, PWA_USER,
-# PWA_CGROUP. Hasil: variabel K_<KUNCI> (kosong = tak diset, bawaan titik masuk berlaku).
+# PWA_CGROUP, AMBANG_MINGGUAN_MAKS (plafon kuota mingguan runtime, 1..100, bawaan daemon 80), PROBE_PER_HARI
+# (anggaran probe kuota per hari, 0..1000, bawaan daemon 24). Hasil: variabel K_<KUNCI> (kosong = tak diset, bawaan titik masuk berlaku).
 urai_konfig_m5() {
   K_REPO='' K_PROJECT='' K_AKUN_GITHUB='' K_CAIRN_MC2='' K_SESI_PER_HARI='' K_WORKFLOW_CI='' K_PWA_USER='' K_PWA_CGROUP=''
+  K_AMBANG_MINGGUAN_MAKS='' K_PROBE_PER_HARI=''
   for a in "$@"; do
     k=${a%%=*}
     v=${a#*=}
     [ "$k" != "$a" ] || gagal "argumen m5 '$a' bukan KUNCI=NILAI"
     case $k in
-    REPO | PROJECT | AKUN_GITHUB | CAIRN_MC2 | SESI_PER_HARI | WORKFLOW_CI | PWA_USER | PWA_CGROUP) ;;
+    REPO | PROJECT | AKUN_GITHUB | CAIRN_MC2 | SESI_PER_HARI | WORKFLOW_CI | PWA_USER | PWA_CGROUP | \
+      AMBANG_MINGGUAN_MAKS | PROBE_PER_HARI) ;;
     *) gagal "kunci m5 tak dikenal: $k" ;;
     esac
     eval "lama=\${K_$k}"
@@ -39,6 +42,14 @@ urai_konfig_m5() {
     cocok '0|[1-9][0-9]{0,4}' "$K_SESI_PER_HARI" && [ "$K_SESI_PER_HARI" -le 10000 ] ||
       gagal "SESI_PER_HARI di luar 0..10000"
   fi
+  if [ -n "$K_AMBANG_MINGGUAN_MAKS" ]; then
+    cocok '[1-9][0-9]{0,2}' "$K_AMBANG_MINGGUAN_MAKS" && [ "$K_AMBANG_MINGGUAN_MAKS" -le 100 ] ||
+      gagal "AMBANG_MINGGUAN_MAKS di luar 1..100"
+  fi
+  if [ -n "$K_PROBE_PER_HARI" ]; then
+    cocok '0|[1-9][0-9]{0,3}' "$K_PROBE_PER_HARI" && [ "$K_PROBE_PER_HARI" -le 1000 ] ||
+      gagal "PROBE_PER_HARI di luar 0..1000"
+  fi
   [ -z "$K_WORKFLOW_CI" ] || cocok '[A-Za-z0-9][A-Za-z0-9._-]{0,99}' "$K_WORKFLOW_CI" || gagal "WORKFLOW_CI tidak valid"
   [ -z "$K_PWA_USER" ] || cocok '[a-z_][a-z0-9_-]{0,31}' "$K_PWA_USER" || gagal "PWA_USER tidak valid"
   if [ -n "$K_PWA_CGROUP" ]; then
@@ -52,7 +63,7 @@ urai_konfig_m5() {
 # sudah dibatasi karakter aman (tanpa spasi, kutip, %, $, newline), jadi aman di Environment="…".
 isi_konfig_m5() { # <TS> <SHA>
   printf '%s\n' "# Dibuat tahap m5 M5b (TS $1, SHA $2). NON-RAHASIA; rahasia hanya lewat LoadCredential." '[Service]'
-  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP; do
+  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP AMBANG_MINGGUAN_MAKS PROBE_PER_HARI; do
     eval "v=\${K_$k}"
     [ -z "$v" ] || printf 'Environment="SENESCHAL_%s=%s"\n' "$k" "$v"
   done

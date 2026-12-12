@@ -30,6 +30,37 @@ export const ALAT = Object.freeze({
   perencana: Object.freeze(["Read", "Glob", "Grep", "mcp__cairn"]),
 });
 
+/**
+ * Probe kuota mingguan (milik root, tak bisa diubah daemon; perubahan = PR K6): satu giliran haiku tanpa alat
+ * dan tanpa repo yang gunanya HANYA memancing jawaban hulu ber-header kuota 7 hari (egress menulisnya ke
+ * `/run/seneschal/kuota/7d.json`); keluaran sesi probe tak dipakai untuk keputusan apa pun. Probe berjalan di
+ * unit slot `plan` yang sudah ada (tanpa unit/user/direktori socket baru): parameter.json berjenis `probe`
+ * hanya sah di slot ini, dan model/effort/giliran dikunci. Prompt, model, dan flag tetap di kode ini; daemon
+ * hanya menulis prompt yang HARUS persis `PROMPT_PROBE` (wrapper menolak selain itu: `PROMPT_TIDAK_VALID`).
+ */
+export const JENIS_PROBE = "probe";
+export const SLOT_PROBE = Object.freeze(["plan"]);
+export const MODEL_PROBE = "haiku";
+export const EFFORT_PROBE = "low";
+export const PROMPT_PROBE = "Reply with the single word: ok";
+/** argv probe: tanpa --effort/--add-dir/--mcp-config/--allowedTools; tanpa alat (`--tools ""`) dan tanpa MCP. */
+export const ARGV_PROBE = Object.freeze([
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--model",
+  MODEL_PROBE,
+  "--max-turns",
+  "1",
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--setting-sources",
+  "user",
+  "--no-session-persistence",
+]);
+
 export const JALUR = Object.freeze({
   spool: "/var/spool/seneschal",
   logSesi: "/var/log/seneschal/sesi",
@@ -276,6 +307,16 @@ export function validasiParameter(teks, slot, id) {
   if (!objekPolos(p) || Object.keys(p).some((k) => !kunci.includes(k)) || p.versi !== 1) {
     throw galat("PARAMETER_TIDAK_VALID");
   }
+  // Probe kuota: jenis khusus, hanya di slot SLOT_PROBE, dengan model/effort/giliran terkunci dan tanpa skema.
+  if (p.jenis === JENIS_PROBE) {
+    if (!SLOT_PROBE.includes(slot)) throw galat("JENIS_TIDAK_VALID");
+    if (p.model !== MODEL_PROBE) throw galat("MODEL_TIDAK_VALID");
+    if (p.effort !== EFFORT_PROBE) throw galat("EFFORT_TIDAK_VALID");
+    if (p.giliran !== 1) throw galat("GILIRAN_TIDAK_VALID");
+    if (p.sesi !== id) throw galat("SESI_TIDAK_COCOK");
+    if (p.skema !== undefined) throw galat("SKEMA_TIDAK_VALID");
+    return { jenis: JENIS_PROBE, model: p.model, effort: p.effort, giliran: 1, skema: undefined };
+  }
   if (p.jenis !== SLOT[slot]) throw galat("JENIS_TIDAK_VALID");
   if (typeof p.model !== "string" || !RE_MODEL.test(p.model)) throw galat("MODEL_TIDAK_VALID");
   if (!EFFORT.includes(p.effort)) throw galat("EFFORT_TIDAK_VALID");
@@ -294,6 +335,7 @@ export function validasiParameter(teks, slot, id) {
 
 /** argv claude, selaras `bangunArgumen` (M1b): semua flag tetap, nilai tervalidasi, prompt lewat stdin. */
 export function bangunArgv(param, pohon, id) {
+  if (param.jenis === JENIS_PROBE) return [...ARGV_PROBE];
   return [
     "-p",
     "--output-format",

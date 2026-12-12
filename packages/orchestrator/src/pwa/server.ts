@@ -16,6 +16,7 @@ import {
   GalatOpPwa,
   type HasilArahanPwa,
   type KodePwa,
+  type KuotaPwa,
   OP_KENDALI,
   type OpPwa,
   type PermintaanPwa,
@@ -49,6 +50,14 @@ export interface PenyediaPwa {
   arahan(a: ArgArahan): Promise<HasilArahanPwa>;
   /** v3: ≤ 50 permintaan terbaru, tanpa teks. */
   arahanDaftar(): Promise<{ arahan: ArahanPwa[] }>;
+  /** v4 `kuota` (baca): ringkasan kuota mingguan, ambang, plafon, anggaran probe. */
+  kuota(): Promise<KuotaPwa>;
+  /**
+   * v4 `atur_ambang` (tulis; diperlakukan sebagai op kendali: laju + antrean serial). `ambang` bulat 1..100 dari
+   * parser; di atas plafon root → lempar `GalatOpPwa("AMBANG_DI_ATAS_PLAFON")` (tak ada yang diubah). `peer` =
+   * identitas peer terverifikasi (uid) untuk audit. Kembalian = keadaan kuota SESUDAH perubahan.
+   */
+  aturAmbang(ambang: number, peer: { uid: number }): Promise<KuotaPwa>;
 }
 
 export interface BatasPwa {
@@ -134,7 +143,8 @@ const baris = (x: unknown) => `${JSON.stringify(x)}\n`;
  */
 const galat = (id: string | null, kode: KodePwa, v: VersiPwa = 1) =>
   baris({ v, id, ok: false, galat: kode });
-const KENDALI = new Set<string>(OP_KENDALI);
+/** Op yang melewati laju kendali dan antrean serial: kendali v1-v3 + `atur_ambang` (v4). */
+const KENDALI = new Set<string>([...OP_KENDALI, "atur_ambang"]);
 class BatasWaktu extends Error {}
 class Dibatalkan extends Error {}
 
@@ -294,7 +304,7 @@ export class ServerPwa {
         .then(async () => {
           for (const b of daftar) {
             if (s.destroyed || s.writableEnded) return;
-            if (!(await this.kirim(s, await this.jawab(b)))) return;
+            if (!(await this.kirim(s, await this.jawab(b, { uid: info?.uid ?? -1 })))) return;
           }
           if (raksasa) return this.tolak(s, "PESAN_TERLALU_BESAR");
           if (!s.destroyed) s.resume();
@@ -306,7 +316,7 @@ export class ServerPwa {
     s.resume();
   }
 
-  private async jawab(b: Buffer): Promise<string> {
+  private async jawab(b: Buffer, peer: { uid: number }): Promise<string> {
     // Laju sebelum parse (seperti jembatan): banjir sampah tetap dibatasi; jawaban galat tanpa id.
     if (!this.lajuUmum.ambil()) return galat(null, "LAJU_TERLAMPAUI");
     const u = uraiPermintaan(b.toString("utf8"));
@@ -326,7 +336,7 @@ export class ServerPwa {
       this.catat({ kejadian: "kendali_hasil", op, hasil: "laju" });
       return galat(id, "LAJU_TERLAMPAUI", v);
     }
-    return this.jawabKendali(u.minta);
+    return this.jawabKendali(u.minta, peer);
   }
 
   /**
@@ -373,8 +383,13 @@ export class ServerPwa {
    * sebelumnya benar-benar selesai (atau `plafonKendaliMs`). Batas waktu hanya memutus jawaban ke klien.
    * Audit: percobaan dicatat sebelum penyedia dipanggil, lalu hasilnya.
    */
-  private async jawabKendali(m: PermintaanPwa): Promise<string> {
-    const audit = { op: m.op, ...(m.slot ? { slot: m.slot } : {}) };
+  private async jawabKendali(m: PermintaanPwa, peer: { uid: number }): Promise<string> {
+    // `ambang` (angka, bukan rahasia) ikut jejak audit server bersama op; audit DB lengkap ada di penyedia.
+    const audit = {
+      op: m.op,
+      ...(m.slot ? { slot: m.slot } : {}),
+      ...(m.ambang !== undefined ? { ambang: m.ambang } : {}),
+    };
     if (this.jumlahKendali >= this.batas.maksAntreKendali) {
       // Penyedia macet → antrean tak tumbuh tanpa batas dan op basi tak dijalankan bermenit-menit kemudian.
       this.catat({ kejadian: "kendali_antre_penuh", ...audit });
@@ -388,7 +403,7 @@ export class ServerPwa {
         this.catat({ kejadian: "kendali_dibatalkan", ...audit });
         throw new Dibatalkan();
       }
-      return this.panggil(m);
+      return this.panggil(m, peer);
     });
     // Plafon dihitung sejak operasi ini MULAI (setelah `sebelum`), bukan sejak masuk antrean.
     const lepas = (e?: unknown) => {
@@ -404,7 +419,13 @@ export class ServerPwa {
     } catch (e) {
       const habis = e instanceof BatasWaktu;
       const label = habis ? "batas_waktu" : e instanceof Dibatalkan ? "dibatalkan" : "gagal";
-      this.catat({ kejadian: "kendali_hasil", ...audit, hasil: label });
+      const kodeOp = e instanceof GalatOpPwa ? e.kode : undefined;
+      this.catat({
+        kejadian: "kendali_hasil",
+        ...audit,
+        hasil: kodeOp ? kodeOp.toLowerCase() : label,
+      });
+      if (kodeOp) return galat(m.id, kodeOp, m.v);
       if (habis)
         asli.then(
           () => this.catat({ kejadian: "kendali_terlambat", ...audit, hasil: "selesai" }),
@@ -432,7 +453,7 @@ export class ServerPwa {
     return { teks, hasil: "ok" };
   }
 
-  private panggil(m: PermintaanPwa): Promise<unknown> {
+  private panggil(m: PermintaanPwa, peer: { uid: number } = { uid: -1 }): Promise<unknown> {
     const p = this.o.penyedia;
     const op: OpPwa = m.op;
     switch (op) {
@@ -454,6 +475,12 @@ export class ServerPwa {
         return m.arahan ? p.arahan(m.arahan) : Promise.reject(new Error("arahan wajib"));
       case "arahan_daftar":
         return p.arahanDaftar();
+      case "kuota":
+        return p.kuota();
+      case "atur_ambang":
+        return m.ambang !== undefined
+          ? p.aturAmbang(m.ambang, peer)
+          : Promise.reject(new Error("ambang wajib"));
     }
   }
 
