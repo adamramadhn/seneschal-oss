@@ -219,7 +219,7 @@ export function alasanBodyDitolak(j) {
 const H_KUOTA_UTILISASI = "anthropic-ratelimit-unified-7d-utilization";
 const H_KUOTA_RESET = "anthropic-ratelimit-unified-7d-reset";
 const H_KUOTA_STATUS = "anthropic-ratelimit-unified-7d-status";
-/** Pecahan desimal ketat (mis. `0.71`); tanpa eksponen, tanda, spasi, atau nol di depan berlebih. */
+/** Angka desimal ketat (mis. `0.71`, `1e-05`): eksponen boleh; tanpa tanda, spasi, hex; ≤ 32 karakter, lalu `Number()`. */
 const RE_UTILISASI = /^[0-9]{1,3}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?$/;
 const UTILISASI_PANJANG_MAKS = 32;
 /** Epoch detik bulat 10-11 digit; rentang terhadap jam baca dicek terpisah. */

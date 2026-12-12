@@ -749,6 +749,35 @@ describe("PenyediaPwaDaemon v4: kuota + atur_ambang", () => {
       await expect(w.p.aturAmbang(x, { uid: 1 })).rejects.toBeInstanceOf(Error);
   });
 
+  it("B1: restart + 7d.json hilang saat jeda ambang → kuota dan atur_ambang tetap lolos validator kontrak", async () => {
+    const w = dunia4({ persen: 71.3 });
+    await w.gerbang.gerbangMulai(); // masuk jeda ambang (bacaan tersimpan)
+    // restart: gerbang baru atas DB yang sama, berkas bacaan hilang (tmpfs)
+    const g2 = new GerbangKuota({
+      baca: () => {
+        throw new GalatKuota("akses", "hilang");
+      },
+      jam: () => T0 + 3600_000,
+      plafon: 80,
+      status: w.status,
+      anggaran: new PenghitungProbe(w.d, 24, () => new Date(T0)),
+      jumlahBerjalan: async () => 0,
+      hentikanSemua: async () => ({ dihentikan: 0, gagal: 0 }),
+    });
+    const p = new PenyediaPwaDaemon({ ...w.opsi, kuota: g2 });
+    const k = await p.kuota();
+    expect(jawabanSah("kuota", k, 4)).toBe(true);
+    expect(k).toMatchObject({
+      terbaca: true,
+      status: "ambang",
+      utilisasiPersen: 71.3,
+      umurBacaanMs: 3600_000 + 2000,
+    });
+    const a = await p.aturAmbang(75, { uid: 7 });
+    expect(jawabanSah("atur_ambang", a, 4)).toBe(true);
+    expect(a.ambangTersimpan).toBe(75);
+  });
+
   it("tanpa sumber kuota → melempar (server menjawab GAGAL_INTERNAL), bukan jawaban palsu", async () => {
     const w = dunia();
     await expect(w.p.kuota()).rejects.toBeInstanceOf(Error);

@@ -1297,6 +1297,26 @@ describe("kuota mingguan di siklus (fail-closed, ambang, plafon): gerbang sebelu
     k.bersih();
   });
 
+  it("N5: sesudah gerbang lolos (mis. probe memakan waktu), tabel slot dibaca ULANG: slot yang terisi selama gerbang tak dialokasikan", async () => {
+    const unitSisa: string[] = [];
+    const d = await dunia({
+      unitSisa,
+      kuota: {
+        pantau: async () => {},
+        gerbangMulai: async () => {
+          // selama gerbang/probe berjalan, unit lain mengisi kedua slot pekerja
+          unitSisa.push(`seneschal-sesi-p1@${randomUUID()}.service`);
+          unitSisa.push(`seneschal-sesi-p2@${randomUUID()}.service`);
+          return { boleh: true as const };
+        },
+      },
+    });
+    d.status.mulaiAlur("T-91", REPO);
+    await d.s.langkah();
+    await d.s.tunggu();
+    expect(d.log.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
+  });
+
   it("galat gerbang (mis. DB) → sesi baru ditahan KUOTA_TAK_TERBACA, bukan lolos", async () => {
     const d = await dunia({
       kuota: {

@@ -68,6 +68,25 @@ with os.fdopen(fd, "rb") as f:
         sys.exit(1)
 sys.exit(0 if isinstance(o, dict) and o.get("terjeda") is True else 1)'
 
+# Bentuk bacaan kuota `7d.json` (tanpa mencetak nilai): berkas biasa tanpa symlink, <= 4 KiB, JSON {versi:1, utilisasi
+# 0..1.5, resetsAt bulat dalam [dibaca-1 hari, dibaca+8 hari], status null|enum, dibaca ms}; keluar 0 bila sah.
+KUOTA_PY='import json, os, re, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            sys.exit(1)
+        o = json.loads(f.read(4097)[:4096])
+    ok = isinstance(o, dict) and sorted(o) == ["dibaca", "resetsAt", "status", "utilisasi", "versi"] and o["versi"] == 1
+    u, r, d, s = o["utilisasi"], o["resetsAt"], o["dibaca"], o["status"]
+    ok = ok and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (u, r, d))
+    ok = ok and 0 <= u <= 1.5 and isinstance(r, int) and isinstance(d, int) and d > 0
+    ok = ok and d / 1000 - 86400 <= r <= d / 1000 + 8 * 86400
+    ok = ok and (s is None or (isinstance(s, str) and re.fullmatch(r"[a-z][a-z_]{0,31}", s) is not None))
+    sys.exit(0 if ok else 1)
+except Exception:
+    sys.exit(1)'
+
 # Unit daemon harus tidak aktif (matriks/pemasangan mengganti unit di bawahnya).
 daemon_berhenti() {
   case $(systemctl show -P ActiveState seneschal.service 2>/dev/null) in
@@ -516,6 +535,19 @@ m6() {
   if [ -d /run/seneschal/pwa ] && [ "$(stat -c '%U %G %a' /run/seneschal/pwa)" = "seneschal hermes-pwa 2750" ]; then
     lapor ok "A2: /run/seneschal/pwa seneschal:hermes-pwa 2750"
   else lapor no "A2: /run/seneschal/pwa belum ada/izin salah (m3 setelah hermes-pwa ada)"; fi
+  # Bacaan kuota egress (ambang mingguan runtime): direktori wajib ada dengan pemilik/mode persis; berkas 7d.json
+  # BOLEH belum ada (egress belum menerima jawaban hulu: info, bukan gagal), tetapi bila ada harus sah. Tanpa nilai.
+  kd=/run/seneschal/kuota
+  if [ -d "$kd" ] && [ ! -L "$kd" ] && [ "$(stat -c '%U %G %a' "$kd")" = "seneschal-egress seneschal 2750" ]; then
+    lapor ok "kuota: $kd seneschal-egress:seneschal 2750"
+  else lapor no "kuota: $kd belum ada/izin salah (tmpfiles MS2 tahap 6; egress di-restart sesudahnya, tahap 7)"; fi
+  kb=$kd/7d.json
+  if [ ! -e "$kb" ] && [ ! -L "$kb" ]; then
+    echo "info - kuota: 7d.json belum ada (menunggu jawaban hulu pertama atau probe; sesi baru ditahan sampai ada)"
+  elif [ -f "$kb" ] && [ ! -L "$kb" ] && [ "$(stat -c '%U %G %a' "$kb")" = "seneschal-egress seneschal 640" ] &&
+    python3 -I -c "$KUOTA_PY" "$kb"; then
+    lapor ok "kuota: 7d.json seneschal-egress:seneschal 640, bentuk sah (nilai tak dicetak)"
+  else lapor no "kuota: 7d.json bukan berkas biasa seneschal-egress:seneschal 640 atau bentuk tak sah"; fi
   if systemctl is-active --quiet seneschal.service; then lapor ok "daemon aktif"; else lapor no "MENUNGGU m5: daemon belum aktif"; fi
   # S4 review #114: kode terpasang = SHA TS ini (m6 dijalankan dari checkout SHA yang sama dengan m5).
   if [ -f "$KODE/SHA" ] && [ "$(cat "$KODE/SHA")" = "$SHA" ]; then lapor ok "kode $KODE = SHA $SHA"

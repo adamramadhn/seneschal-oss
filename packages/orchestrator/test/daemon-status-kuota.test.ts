@@ -160,11 +160,26 @@ describe("StatusDaemon: ambang kuota tersimpan + audit_kuota (tambahan aditif, t
     siapkanDirStatus(d);
     const a = StatusDaemon.buka(d);
     expect(a.jedaAmbangKuota()).toBeNull();
-    a.masukJedaAmbangKuota({ resetsAtS: 1_800_000_000, ambangMasuk: 60, utilisasi: 65.5 });
-    a.perbaruiJedaAmbangKuota({ resetsAtS: 1_800_600_000, ambangMasuk: 70 });
+    a.masukJedaAmbangKuota({
+      resetsAtS: 1_800_000_000,
+      ambangMasuk: 60,
+      utilisasi: 65.5,
+      dibacaMs: 1_799_999_000_000,
+    });
+    a.perbaruiJedaAmbangKuota({
+      resetsAtS: 1_800_600_000,
+      ambangMasuk: 70,
+      utilisasi: 71.5,
+      dibacaMs: 1_800_000_000_000,
+    });
     a.tutup();
     const b = StatusDaemon.buka(d);
-    expect(b.jedaAmbangKuota()).toEqual({ resetsAtS: 1_800_600_000, ambangMasuk: 70 });
+    expect(b.jedaAmbangKuota()).toEqual({
+      resetsAtS: 1_800_600_000,
+      ambangMasuk: 70,
+      utilisasi: 71.5,
+      dibacaMs: 1_800_000_000_000,
+    });
     b.keluarJedaAmbangKuota({ utilisasi: 3, ambang: 70, sebab: "reset" });
     expect(b.jedaAmbangKuota()).toBeNull();
     expect(b.daftarAuditKuota(10).map((x) => [x.kejadian, x.sebab])).toEqual([
@@ -172,16 +187,22 @@ describe("StatusDaemon: ambang kuota tersimpan + audit_kuota (tambahan aditif, t
       ["masuk_ambang", null],
     ]);
     // transaksi: sebab tak sah → ditolak sebelum menulis; jeda tak hilang
-    b.masukJedaAmbangKuota({ resetsAtS: 1_800_000_000, ambangMasuk: 60, utilisasi: 61 });
+    b.masukJedaAmbangKuota({
+      resetsAtS: 1_800_000_000,
+      ambangMasuk: 60,
+      utilisasi: 61,
+      dibacaMs: 5,
+    });
     expect(() => b.keluarJedaAmbangKuota({ utilisasi: 3, ambang: 60, sebab: "ada spasi" })).toThrow(
       kode("STATUS_MASUKAN_TIDAK_VALID"),
     );
     expect(b.jedaAmbangKuota()).not.toBeNull();
     for (const salah of [
-      { resetsAtS: 0, ambangMasuk: 60, utilisasi: 1 },
-      { resetsAtS: 5, ambangMasuk: 0, utilisasi: 1 },
-      { resetsAtS: 5, ambangMasuk: 101, utilisasi: 1 },
-      { resetsAtS: 5, ambangMasuk: 60, utilisasi: Number.NaN },
+      { resetsAtS: 0, ambangMasuk: 60, utilisasi: 1, dibacaMs: 5 },
+      { resetsAtS: 5, ambangMasuk: 0, utilisasi: 1, dibacaMs: 5 },
+      { resetsAtS: 5, ambangMasuk: 101, utilisasi: 1, dibacaMs: 5 },
+      { resetsAtS: 5, ambangMasuk: 60, utilisasi: Number.NaN, dibacaMs: 5 },
+      { resetsAtS: 5, ambangMasuk: 60, utilisasi: 1, dibacaMs: 0 },
     ])
       expect(() => b.masukJedaAmbangKuota(salah)).toThrow(kode("STATUS_MASUKAN_TIDAK_VALID"));
     b.tutup();
@@ -194,5 +215,26 @@ describe("StatusDaemon: ambang kuota tersimpan + audit_kuota (tambahan aditif, t
     expect(() => s.catatAuditKuota({ kejadian: "henti_plafon", gagal: -1 })).toThrow(
       kode("STATUS_MASUKAN_TIDAK_VALID"),
     );
+  });
+
+  it("penanda tak_terbaca persisten + audit atomik (N8)", () => {
+    const d = dirSementara();
+    siapkanDirStatus(d);
+    const a = StatusDaemon.buka(d);
+    expect(a.takTerbacaKuota()).toBe(false);
+    a.aturTakTerbacaKuota({ nilai: true, sebab: "belum_ada" });
+    a.tutup();
+    const b = StatusDaemon.buka(d);
+    expect(b.takTerbacaKuota()).toBe(true);
+    b.aturTakTerbacaKuota({ nilai: false, sebab: "pulih" });
+    expect(b.takTerbacaKuota()).toBe(false);
+    expect(b.daftarAuditKuota(5).map((x) => x.kejadian)).toEqual([
+      "tak_terbaca_keluar",
+      "tak_terbaca_masuk",
+    ]);
+    expect(() => b.aturTakTerbacaKuota({ nilai: true, sebab: "ada spasi" })).toThrow(
+      kode("STATUS_MASUKAN_TIDAK_VALID"),
+    );
+    b.tutup();
   });
 });

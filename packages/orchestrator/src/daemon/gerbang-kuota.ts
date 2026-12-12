@@ -59,6 +59,8 @@ export interface OpsiGerbangKuota {
     | "masukJedaAmbangKuota"
     | "perbaruiJedaAmbangKuota"
     | "keluarJedaAmbangKuota"
+    | "takTerbacaKuota"
+    | "aturTakTerbacaKuota"
   >;
   /**
    * TAFSIRAN (root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN`, bawaan `false`): `true` = ambang DINAIKKAN di atas
@@ -74,8 +76,16 @@ export interface OpsiGerbangKuota {
   /** Jumlah sesi yang sedang berjalan (proses ini + unit systemd). */
   jumlahBerjalan: () => Promise<number>;
   /** Henti paksa semua sesi (jalur `henti_paksa`: batalkan sesi proses ini + stop unit): berhasil vs gagal. */
-  hentikanSemua: () => Promise<{ dihentikan: number; gagal: number }>;
+  hentikanSemua: () => Promise<{ dihentikan: number; gagal: number; galatDaftar?: boolean }>;
   catat?: (k: Record<string, unknown>) => void;
+}
+
+interface JedaAmbang {
+  resetsAtS: number;
+  ambangMasuk: number;
+  /** Bacaan saat masuk / jendela terakhir (persen, jam egress ms): tampilan sah walau berkas bacaan hilang. */
+  utilisasi: number;
+  dibacaMs: number;
 }
 
 export class GerbangKuota {
@@ -83,7 +93,11 @@ export class GerbangKuota {
   private bacaTerakhirMs = Number.NEGATIVE_INFINITY;
   private gagal = 0;
   private bentukBuruk = false;
-  private jedaAmbang: { resetsAtS: number; ambangMasuk: number } | null = null;
+  private jedaAmbang: JedaAmbang | null = null;
+  /** Jeda tersimpan tak bisa dimuat (galat DB): keadaan TAK DIKENAL = sesi baru ditahan (bukan dianggap tak ada). */
+  private jedaTakDikenal = false;
+  /** Persist jeda yang gagal: dicoba ulang tiap `terapkan` sampai berhasil. */
+  private simpanTertunda: "masuk" | "perbarui" | null = null;
   private takTerbacaDicatat = false;
   private sedangProbe = false;
   private sedangHenti = false;
@@ -94,10 +108,22 @@ export class GerbangKuota {
 
   constructor(private readonly o: OpsiGerbangKuota) {
     // Jeda ambang bertahan lintas restart (deploy/crash/OOM/reboot): dimuat dari DB, tanpa audit ganda.
+    this.jedaTakDikenal = true;
+    this.muatUlangJeda();
     try {
-      this.jedaAmbang = o.status.jedaAmbangKuota();
+      this.takTerbacaDicatat = o.status.takTerbacaKuota();
     } catch {
-      this.jedaAmbang = null;
+      this.takTerbacaDicatat = false;
+    }
+  }
+
+  /** Muat jeda tersimpan; gagal → tetap `jedaTakDikenal` (gagal-tertutup), dicoba lagi di panggilan berikut. */
+  private muatUlangJeda(): void {
+    if (!this.jedaTakDikenal) return;
+    try {
+      this.jedaAmbang = this.o.status.jedaAmbangKuota();
+      this.jedaTakDikenal = false;
+    } catch {
       this.catat({ kejadian: "kuota_jeda_tak_termuat" });
     }
   }
@@ -184,6 +210,7 @@ export class GerbangKuota {
   }
 
   private statusDari(now: number): StatusKuota {
+    if (this.jedaTakDikenal) return "tak_terbaca";
     if (this.sebelumReset(now)) return "ambang";
     if (this.takTerbacaMentah(now)) return "tak_terbaca";
     if (this.jedaAmbang) return "ambang";
@@ -205,26 +232,44 @@ export class GerbangKuota {
   }
 
   private masukAmbang(b: BacaanKuota, persen: number, ambang: number): void {
-    this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
-    try {
-      this.o.status.masukJedaAmbangKuota({
-        resetsAtS: b.resetsAt,
-        ambangMasuk: ambang,
-        utilisasi: persen,
-      });
-    } catch {
-      // Tetap ditahan di memori (gagal-tertutup); setelah restart keadaan dihitung ulang dari bacaan.
-      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "masuk" });
-    }
+    this.jedaAmbang = {
+      resetsAtS: b.resetsAt,
+      ambangMasuk: ambang,
+      utilisasi: persen,
+      dibacaMs: b.dibaca,
+    };
     this.catat({ kejadian: "kuota_masuk_ambang", utilisasi: persen, baru: ambang });
+    this.simpanTertunda = "masuk";
+    this.cobaSimpanJeda();
   }
 
-  private jendelaBaru(resetsAtS: number, ambang: number): void {
-    this.jedaAmbang = { resetsAtS, ambangMasuk: ambang };
+  private jendelaBaru(b: BacaanKuota, persen: number, ambang: number): void {
+    this.jedaAmbang = {
+      resetsAtS: b.resetsAt,
+      ambangMasuk: ambang,
+      utilisasi: persen,
+      dibacaMs: b.dibaca,
+    };
+    if (this.simpanTertunda !== "masuk") this.simpanTertunda = "perbarui";
+    this.cobaSimpanJeda();
+  }
+
+  /**
+   * Persist jeda (masuk: baris + audit atomik; perbarui: baris saja). Gagal → tetap ditahan di memori dan DICOBA
+   * ULANG tiap `terapkan` sampai berhasil (audit `masuk_ambang` baru tertulis saat persist berhasil: tanpa ganda).
+   */
+  private cobaSimpanJeda(): void {
+    const j = this.jedaAmbang;
+    if (!this.simpanTertunda || !j) {
+      this.simpanTertunda = null;
+      return;
+    }
     try {
-      this.o.status.perbaruiJedaAmbangKuota({ resetsAtS, ambangMasuk: ambang });
+      if (this.simpanTertunda === "masuk") this.o.status.masukJedaAmbangKuota(j);
+      else this.o.status.perbaruiJedaAmbangKuota(j);
+      this.simpanTertunda = null;
     } catch {
-      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "perbarui" });
+      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: this.simpanTertunda });
     }
   }
 
@@ -254,12 +299,22 @@ export class GerbangKuota {
 
   /** Terapkan keadaan dari bacaan terbaik: audit tak-terbaca, plafon (henti paksa), masuk/keluar jeda ambang. */
   private async terapkan(now: number): Promise<void> {
+    this.muatUlangJeda();
+    if (this.simpanTertunda) this.cobaSimpanJeda();
     const takTerbaca = !this.sebelumReset(now) && this.takTerbacaMentah(now);
     if (takTerbaca !== this.takTerbacaDicatat) {
-      this.takTerbacaDicatat = takTerbaca;
-      this.audit(takTerbaca ? "tak_terbaca_masuk" : "tak_terbaca_keluar", {
-        sebab: takTerbaca ? this.sebabTakTerbaca(now) : "pulih",
-      });
+      const sebab = takTerbaca ? this.sebabTakTerbaca(now) : "pulih";
+      try {
+        // Penanda persisten + audit atomik: tak diaudit ulang tiap restart; gagal → dicoba lagi siklus berikut.
+        this.o.status.aturTakTerbacaKuota({ nilai: takTerbaca, sebab });
+        this.takTerbacaDicatat = takTerbaca;
+        this.catat({
+          kejadian: takTerbaca ? "kuota_tak_terbaca_masuk" : "kuota_tak_terbaca_keluar",
+          sebab,
+        });
+      } catch {
+        this.catat({ kejadian: "kuota_audit_gagal", audit: "tak_terbaca" });
+      }
     }
     const b = this.terbaik;
     if (!b || this.takTerbacaMentah(now)) return;
@@ -275,7 +330,7 @@ export class GerbangKuota {
     if (b.dibaca > resetMs) {
       // Bacaan SESUDAH resetsAt yang dicatat saat masuk: satu-satunya jalan lepas (selain opsi ambang dinaikkan).
       if (persen < ambang) this.lepasAmbang("reset", persen, ambang);
-      else if (b.resetsAt > this.jedaAmbang.resetsAtS) this.jendelaBaru(b.resetsAt, ambang);
+      else if (b.resetsAt > this.jedaAmbang.resetsAtS) this.jendelaBaru(b, persen, ambang);
     } else {
       this.lepasBilaAmbangDinaikkan(now);
     }
@@ -294,12 +349,20 @@ export class GerbangKuota {
     try {
       const n = await this.o.jumlahBerjalan();
       if (n < 1) return;
-      const h = await this.o.hentikanSemua();
+      let h: { dihentikan: number; gagal: number; galatDaftar?: boolean };
+      try {
+        h = await this.o.hentikanSemua();
+      } catch {
+        // Henti paksa gagal total: audit TETAP ditulis, kegagalan tercatat (semua sesi dihitung gagal dihentikan).
+        h = { dihentikan: 0, gagal: n, galatDaftar: true };
+        this.catat({ kejadian: "kuota_henti_plafon_gagal" });
+      }
       this.audit("henti_plafon", {
         utilisasi: persen,
         baru: this.o.plafon,
         jumlah: h.dihentikan,
         gagal: h.gagal,
+        ...(h.galatDaftar && { sebab: "daftar_unit_gagal" }),
       });
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
@@ -309,12 +372,12 @@ export class GerbangKuota {
   }
 
   /**
-   * Pantau berkala (tiap langkah siklus; cache 60 dtk, TANPA probe): terapkan plafon pada sesi yang berjalan,
+   * Pantau berkala (tiap langkah siklus; cache 60 dtk, TANPA probe; `paksa` = lewati cache, dipakai pemantau mandiri): terapkan plafon pada sesi yang berjalan,
    * perbarui status, lepas jeda ambang bila syaratnya terpenuhi.
    */
-  async pantau(): Promise<void> {
+  async pantau(paksa = false): Promise<void> {
     const now = this.o.jam();
-    this.baca(now);
+    this.baca(now, paksa);
     await this.terapkan(now);
   }
 
@@ -325,6 +388,9 @@ export class GerbangKuota {
    */
   async gerbangMulai(): Promise<HasilGerbangKuota> {
     let now = this.o.jam();
+    // Jeda tersimpan tak bisa dimuat (galat DB): keadaan tak dikenal = tahan, tanpa probe (bisa sebelum reset).
+    this.muatUlangJeda();
+    if (this.jedaTakDikenal) return { boleh: false, sebab: "KUOTA_TAK_TERBACA" };
     this.baca(now);
     await this.terapkan(now);
     if (!this.segar(now)) {
@@ -407,13 +473,22 @@ export class GerbangKuota {
   ringkasan(): RingkasanKuota {
     const now = this.o.jam();
     this.baca(now);
-    const b = this.terbaik;
     const status = this.statusDari(now);
+    // Bacaan untuk tampilan: berkas bila ada; bila tak ada/lebih lama dari bacaan saat jeda masuk (mis. `7d.json`
+    // hilang sesudah reboot) → bacaan tersimpan di jeda, dengan UMUR SEBENARNYA. Tanpa ini balasan tak sah kontrak.
+    const b = this.terbaik;
+    const j = this.jedaAmbang;
+    const dariJeda = j !== null && (b === null || j.dibacaMs > b.dibaca);
+    const tampil = dariJeda
+      ? { persen: j.utilisasi, resetsAtS: j.resetsAtS, dibaca: j.dibacaMs }
+      : b
+        ? { persen: persenKuota(b.utilisasi), resetsAtS: b.resetsAt, dibaca: b.dibaca }
+        : null;
     return {
       terbaca: status !== "tak_terbaca",
-      utilisasiPersen: b ? persenKuota(b.utilisasi) : null,
-      resetsAt: b ? new Date(b.resetsAt * 1000).toISOString() : null,
-      umurBacaanMs: b ? Math.max(0, now - b.dibaca) : null,
+      utilisasiPersen: tampil ? tampil.persen : null,
+      resetsAt: tampil ? new Date(tampil.resetsAtS * 1000).toISOString() : null,
+      umurBacaanMs: tampil ? Math.max(0, now - tampil.dibaca) : null,
       ambang: this.ambangEfektif(),
       ambangTersimpan: this.ambangTersimpan(),
       plafon: this.o.plafon,

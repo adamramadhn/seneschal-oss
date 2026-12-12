@@ -1565,3 +1565,58 @@ describe("m4 ip_bukti: keputusan IPAddressDeny di driver (W1 review #117)", () =
     expect(o.match(/^ok - IPAddressDeny [0-9][^\n]*ditolak eBPF/gm)?.length).toBe(3);
   });
 });
+
+describe("m6: pemeriksaan bacaan kuota egress (N10)", () => {
+  it("direktori /run/seneschal/kuota wajib seneschal-egress:seneschal 2750; 7d.json belum ada = info (bukan gagal); ada = pemilik/grup/mode/bentuk tanpa mencetak nilai", () => {
+    const t = tahap("m6");
+    expect(t).toContain('"seneschal-egress seneschal 2750"');
+    expect(t).toContain('"seneschal-egress seneschal 640"');
+    expect(t).toContain('echo "info - kuota: 7d.json belum ada');
+    expect(t).toContain('python3 -I -c "$KUOTA_PY" "$kb"');
+    expect(t).not.toMatch(/cat "\$kb"|echo .*\$\(cat/);
+  });
+  it("KUOTA_PY: sah → 0; bentuk/rentang/tipe/symlink/FIFO salah → 1; tak mencetak apa pun", () => {
+    const py = skrip.slice(
+      skrip.indexOf("KUOTA_PY='") + 10,
+      skrip.indexOf("'\n", skrip.indexOf("KUOTA_PY='")),
+    );
+    const d = dirSementara().akar;
+    const jalan = (isi: unknown) => {
+      const p = join(d, `k${Math.random().toString(16).slice(2)}.json`);
+      writeFileSync(p, typeof isi === "string" ? isi : JSON.stringify(isi));
+      const r = spawnSync("python3", ["-I", "-c", py, p], { encoding: "utf8" });
+      expect(r.stdout + r.stderr).toBe("");
+      return r.status;
+    };
+    const dibaca = 1_797_000_000_000;
+    const sah = {
+      versi: 1,
+      utilisasi: 0.71,
+      resetsAt: dibaca / 1000 + 86400,
+      status: "allowed",
+      dibaca,
+    };
+    expect(jalan(sah)).toBe(0);
+    expect(jalan({ ...sah, status: null, utilisasi: 1e-5 })).toBe(0);
+    for (const x of [
+      "{rusak",
+      [],
+      { ...sah, versi: 2 },
+      { ...sah, tambahan: 1 },
+      { ...sah, utilisasi: 1.6 },
+      { ...sah, utilisasi: "0.5" },
+      { ...sah, utilisasi: true },
+      { ...sah, resetsAt: dibaca / 1000 + 9 * 86400 },
+      { ...sah, resetsAt: dibaca / 1000 - 2 * 86400 },
+      { ...sah, resetsAt: dibaca / 1000 + 0.5 },
+      { ...sah, status: "ALLOWED" },
+      { ...sah, dibaca: 0 },
+    ])
+      expect(jalan(x), JSON.stringify(x)).toBe(1);
+    const p = join(d, "tautan.json");
+    writeFileSync(join(d, "asli.json"), JSON.stringify(sah));
+    symlinkSync(join(d, "asli.json"), p);
+    expect(spawnSync("python3", ["-I", "-c", py, p]).status).toBe(1);
+    expect(spawnSync("python3", ["-I", "-c", py, join(d, "tidak-ada.json")]).status).toBe(1);
+  });
+});

@@ -548,6 +548,17 @@ describe("peluncur probe kuota: unit slot plan yang ada, jenis `probe`, prompt/m
     expect(s.argv.filter((a) => a.includes("start"))).toHaveLength(2);
   });
 
+  it("jalur MASUK_GAGAL (parameter.json tak bisa ditulis): sisa pohon dihapus, tanpa start", async () => {
+    const l = lingkungan();
+    const s = systemd({ log: l.log });
+    // rename berkas ke atas DIREKTORI bernama parameter.json gagal → MASUK_GAGAL
+    mkdirSync(join(l.spool, "sesi", UUID_A, "masuk", "parameter.json"), { recursive: true });
+    const h = await buat(l, s).jalankan(spekProbe(l));
+    expect(h).toEqual({ jenis: "spawn_gagal", alasan: "MASUK_GAGAL" });
+    expect(existsSync(join(l.spool, "sesi", UUID_A))).toBe(false);
+    expect(s.argv.filter((a) => a.includes("start"))).toEqual([]);
+  });
+
   it("jalur start gagal: sisa pohon milik daemon dihapus (tak menggantung), tanpa start kedua", async () => {
     const l = lingkungan();
     const s = systemd({ log: l.log, startGagal: true });

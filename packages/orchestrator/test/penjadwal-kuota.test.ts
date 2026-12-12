@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -84,6 +85,17 @@ describe("pembaca bacaan kuota (berkas egress): penolakan", () => {
     mkdirSync(join(d, "7d.json"));
     expect(jenisGalat(() => baca(join(d, "7d.json")))).toBe("akses");
     expect(jenisGalat(() => baca(join(d, "tidak-ada.json")))).toBe("akses");
+  });
+  it("FIFO atau direktori pada jalur → akses, TANPA menggantung (O_NONBLOCK) dan tanpa galat mentah", () => {
+    const d = dirSementara();
+    const fifo = join(d, "fifo.json");
+    execFileSync("mkfifo", [fifo]);
+    chmodSync(fifo, 0o640);
+    expect(jenisGalat(() => baca(fifo))).toBe("akses");
+    const dir = join(d, "dir.json");
+    mkdirSync(dir);
+    chmodSync(dir, 0o640);
+    expect(jenisGalat(() => baca(dir))).toBe("akses");
   });
   it("ukuran > 4 KiB → akses (tanpa dibaca)", () => {
     const { p } = berkas(`${JSON.stringify(SAH)}${" ".repeat(MAKS_BYTE_KUOTA)}`);

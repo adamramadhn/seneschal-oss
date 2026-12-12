@@ -97,13 +97,15 @@ export const KEJADIAN_AUDIT_KUOTA = [
 export type KejadianAuditKuota = (typeof KEJADIAN_AUDIT_KUOTA)[number];
 const TABEL_KUOTA = `
 CREATE TABLE IF NOT EXISTS kuota_konfig (
-  kunci TEXT PRIMARY KEY CHECK (kunci IN ('ambang')),
+  kunci TEXT PRIMARY KEY CHECK (kunci IN ('ambang', 'tak_terbaca')),
   nilai INTEGER NOT NULL CHECK (nilai BETWEEN 1 AND 100), diubah_ms INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS kuota_jeda (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   resets_at_s INTEGER NOT NULL CHECK (resets_at_s > 0),
   ambang_masuk INTEGER NOT NULL CHECK (ambang_masuk BETWEEN 1 AND 100),
+  utilisasi REAL NOT NULL CHECK (utilisasi >= 0 AND utilisasi <= 150),
+  dibaca_ms INTEGER NOT NULL CHECK (dibaca_ms > 0),
   sejak_ms INTEGER NOT NULL CHECK (sejak_ms >= 0)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS audit_kuota (
@@ -1218,10 +1220,21 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
       );
   }
 
-  /** Jeda ambang yang tersimpan (bertahan lintas restart), atau `null`. Baris rusak → `STATUS_RUSAK`. */
-  jedaAmbangKuota(): { resetsAtS: number; ambangMasuk: number } | null {
+  /**
+   * Jeda ambang yang tersimpan (bertahan lintas restart), atau `null`. Memuat BACAAN saat masuk/jendela terakhir
+   * (utilisasi persen + `dibaca` ms jam egress) agar tampilan tetap sah walau `7d.json` hilang (`/run` tmpfs: reboot).
+   * Baris rusak → `STATUS_RUSAK`.
+   */
+  jedaAmbangKuota(): {
+    resetsAtS: number;
+    ambangMasuk: number;
+    utilisasi: number;
+    dibacaMs: number;
+  } | null {
     const b = this.db
-      .prepare("SELECT resets_at_s, ambang_masuk FROM kuota_jeda WHERE id = 1")
+      .prepare(
+        "SELECT resets_at_s, ambang_masuk, utilisasi, dibaca_ms FROM kuota_jeda WHERE id = 1",
+      )
       .get() as Baris | undefined;
     if (!b) return null;
     return {
@@ -1231,28 +1244,50 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
         "ambang_masuk",
         (x): x is number => typeof x === "number" && bulat(x, 1) && x <= 100,
       ),
+      utilisasi: kolom(
+        b,
+        "utilisasi",
+        (x): x is number => typeof x === "number" && x >= 0 && x <= 150,
+      ),
+      dibacaMs: kolom(b, "dibaca_ms", nomorPositif),
     };
   }
 
+  private jedaSah(x: {
+    resetsAtS: number;
+    ambangMasuk: number;
+    utilisasi: number;
+    dibacaMs: number;
+  }): boolean {
+    return (
+      bulat(x?.resetsAtS, 1) &&
+      bulat(x.ambangMasuk, 1) &&
+      x.ambangMasuk <= 100 &&
+      Number.isFinite(x.utilisasi) &&
+      x.utilisasi >= 0 &&
+      x.utilisasi <= 150 &&
+      bulat(x.dibacaMs, 1)
+    );
+  }
+
   /**
-   * Masuk jeda ambang: baris jeda + audit `masuk_ambang` dalam SATU transaksi (tak ada jeda tanpa audit, tak ada
-   * audit ganda sesudah restart karena keadaan dimuat dari sini).
+   * Masuk jeda ambang: baris jeda (+ bacaan saat masuk) + audit `masuk_ambang` dalam SATU transaksi (tak ada jeda
+   * tanpa audit, tak ada audit ganda sesudah restart karena keadaan dimuat dari sini).
    */
-  masukJedaAmbangKuota(x: { resetsAtS: number; ambangMasuk: number; utilisasi: number }): void {
-    if (
-      !bulat(x?.resetsAtS, 1) ||
-      !bulat(x.ambangMasuk, 1) ||
-      x.ambangMasuk > 100 ||
-      !Number.isFinite(x.utilisasi)
-    )
-      throw tidakValid();
+  masukJedaAmbangKuota(x: {
+    resetsAtS: number;
+    ambangMasuk: number;
+    utilisasi: number;
+    dibacaMs: number;
+  }): void {
+    if (!this.jedaSah(x)) throw tidakValid();
     this.transaksi(() => {
       const kini = this.jam();
       this.db
         .prepare(
-          "INSERT INTO kuota_jeda (id, resets_at_s, ambang_masuk, sejak_ms) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET resets_at_s = excluded.resets_at_s, ambang_masuk = excluded.ambang_masuk, sejak_ms = excluded.sejak_ms",
+          "INSERT INTO kuota_jeda (id, resets_at_s, ambang_masuk, utilisasi, dibaca_ms, sejak_ms) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET resets_at_s = excluded.resets_at_s, ambang_masuk = excluded.ambang_masuk, utilisasi = excluded.utilisasi, dibaca_ms = excluded.dibaca_ms, sejak_ms = excluded.sejak_ms",
         )
-        .run(x.resetsAtS, x.ambangMasuk, kini);
+        .run(x.resetsAtS, x.ambangMasuk, x.utilisasi, x.dibacaMs, kini);
       this.db
         .prepare(
           "INSERT INTO audit_kuota (waktu_ms, kejadian, baru, utilisasi) VALUES (?, 'masuk_ambang', ?, ?)",
@@ -1261,13 +1296,19 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
     });
   }
 
-  /** Jendela baru sesudah reset (bacaan masih ≥ ambang): perbarui `resetsAt`/`ambangMasuk`, tanpa audit. */
-  perbaruiJedaAmbangKuota(x: { resetsAtS: number; ambangMasuk: number }): void {
-    if (!bulat(x?.resetsAtS, 1) || !bulat(x.ambangMasuk, 1) || x.ambangMasuk > 100)
-      throw tidakValid();
+  /** Jendela baru sesudah reset (bacaan masih ≥ ambang): perbarui jeda + bacaan, tanpa audit. */
+  perbaruiJedaAmbangKuota(x: {
+    resetsAtS: number;
+    ambangMasuk: number;
+    utilisasi: number;
+    dibacaMs: number;
+  }): void {
+    if (!this.jedaSah(x)) throw tidakValid();
     this.db
-      .prepare("UPDATE kuota_jeda SET resets_at_s = ?, ambang_masuk = ? WHERE id = 1")
-      .run(x.resetsAtS, x.ambangMasuk);
+      .prepare(
+        "UPDATE kuota_jeda SET resets_at_s = ?, ambang_masuk = ?, utilisasi = ?, dibaca_ms = ? WHERE id = 1",
+      )
+      .run(x.resetsAtS, x.ambangMasuk, x.utilisasi, x.dibacaMs);
   }
 
   /** Keluar jeda ambang: hapus baris + audit `keluar_ambang` dalam SATU transaksi. */
@@ -1285,6 +1326,33 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
           "INSERT INTO audit_kuota (waktu_ms, kejadian, baru, utilisasi, sebab) VALUES (?, 'keluar_ambang', ?, ?, ?)",
         )
         .run(this.jam(), x.ambang, x.utilisasi, x.sebab);
+    });
+  }
+
+  /** Status `tak_terbaca` yang SUDAH diaudit (bertahan lintas restart, agar tak diaudit ulang tiap restart). */
+  takTerbacaKuota(): boolean {
+    return (
+      this.db.prepare("SELECT 1 AS a FROM kuota_konfig WHERE kunci = 'tak_terbaca'").get() !==
+      undefined
+    );
+  }
+
+  /** Catat peralihan tak_terbaca: penanda + audit `tak_terbaca_masuk`/`keluar` dalam SATU transaksi. */
+  aturTakTerbacaKuota(x: { nilai: boolean; sebab: string }): void {
+    if (typeof x?.nilai !== "boolean" || !/^[A-Za-z0-9_.:-]{1,64}$/.test(x.sebab))
+      throw tidakValid();
+    this.transaksi(() => {
+      const kini = this.jam();
+      if (x.nilai)
+        this.db
+          .prepare(
+            "INSERT INTO kuota_konfig (kunci, nilai, diubah_ms) VALUES ('tak_terbaca', 1, ?) ON CONFLICT(kunci) DO UPDATE SET diubah_ms = excluded.diubah_ms",
+          )
+          .run(kini);
+      else this.db.prepare("DELETE FROM kuota_konfig WHERE kunci = 'tak_terbaca'").run();
+      this.db
+        .prepare("INSERT INTO audit_kuota (waktu_ms, kejadian, sebab) VALUES (?, ?, ?)")
+        .run(kini, x.nilai ? "tak_terbaca_masuk" : "tak_terbaca_keluar", x.sebab);
     });
   }
 

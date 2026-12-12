@@ -390,6 +390,7 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
       );
       tulis(masuk, "prompt.txt", s.stdin);
     } catch {
+      if (probe) await bersihkanProbe(unit, p.sesi, s.tenggangMs);
       return { jenis: "spawn_gagal", alasan: "MASUK_GAGAL" };
     }
     // Pendengar abort dipasang SEBELUM start (abort selama `systemctl start` tak boleh hilang).

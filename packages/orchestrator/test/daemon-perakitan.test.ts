@@ -608,7 +608,10 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         }),
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
         peluncurProbe: {
-          jalankan: async () => (probe++, { jenis: "keluar", kode: 0, sinyal: null }),
+          jalankan: async () => {
+            probe++;
+            return { jenis: "keluar", kode: 0, sinyal: null };
+          },
         },
         timpa: {
           unit: { daftarUnitAktif: async () => [`seneschal-sesi-plan@${UUID_A}.service`] },
@@ -650,7 +653,8 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         },
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
       })(k, kred, { env: ENV, catat: () => {} })(st);
-      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      // `Date` TIDAK dipalsukan: cache 60 dtk tak pernah kedaluwarsa, jadi hanya baca paksa yang menambah hitungan.
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       const henti = await (r.mulaiServer as () => Promise<() => Promise<void>>)();
       expect(dibaca).toBe(0);
       await vi.advanceTimersByTimeAsync(60_000);

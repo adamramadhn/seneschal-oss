@@ -3,6 +3,7 @@ import {
   type BacaanKuota,
   GalatKuota,
   GerbangKuota,
+  jawabanSah,
   type OpsiGerbangKuota,
   PenghitungProbe,
   StatusDaemon,
@@ -408,6 +409,23 @@ describe("GerbangKuota: jeda ambang (AMBANG): sesi baru ditahan, tak ada probe s
     expect(d.g.ringkasan().status).toBe("ambang");
   });
 
+  it("jam sudah reset+5 dtk tetapi bacaan rendah segar ber-`dibaca` reset−30 dtk → TETAP ambang (yang dihitung `dibaca`, bukan jam)", async () => {
+    const d = dunia();
+    d.tulis(70, 1000);
+    await d.g.gerbangMulai();
+    d.maju(RESET_S * 1000 + 5000 - d.sekarang());
+    d.tulis(10, 35_000); // dibaca = reset − 30 dtk, umur 35 dtk (segar)
+    await d.g.pantau(true);
+    expect(d.g.ringkasan().status).toBe("ambang");
+    expect(d.status.jedaAmbangKuota()).not.toBeNull();
+    expect(d.kejadian()).not.toContain("keluar_ambang");
+    // kontrol: bacaan ber-`dibaca` sesudah reset yang rendah melepas
+    d.maju(10_000);
+    d.tulis(10, 1000);
+    await d.g.pantau(true);
+    expect(d.kejadian()).toContain("keluar_ambang");
+  });
+
   it("sesudah reset bacaan masih ≥ ambang → tetap ditahan dan resetsAt jendela baru dicatat (tak probe sampai jendela itu berakhir)", async () => {
     const d = dunia();
     d.tulis(70, 1000);
@@ -480,7 +498,11 @@ describe("GerbangKuota: plafon (≥ plafon → henti paksa semua sesi berjalan +
     });
     await g.pantau();
     expect(d.catatan).toContainEqual({ kejadian: "kuota_henti_plafon_gagal" });
-    expect(d.kejadian()).not.toContain("henti_plafon");
+    // hentikanSemua melempar: audit TETAP ditulis dengan kegagalan tercatat (N7)
+    expect(d.status.daftarAuditKuota(10).find((a) => a.kejadian === "henti_plafon")).toMatchObject({
+      sebab: "daftar_unit_gagal",
+      gagal: 1,
+    });
   });
 
   it("bacaan tak terbaca (basi) tak dipakai menghentikan sesi", async () => {
@@ -620,7 +642,7 @@ describe("GerbangKuota: jeda ambang BERTAHAN lintas restart (DB), dua nilai sakl
       d.tulis(70, 1000);
       expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
       expect(d.kejadian()).toEqual(["masuk_ambang"]);
-      expect(d.status.jedaAmbangKuota()).toEqual({ resetsAtS: RESET_S, ambangMasuk: 60 });
+      expect(d.status.jedaAmbangKuota()).toMatchObject({ resetsAtS: RESET_S, ambangMasuk: 60 });
       // restart: gerbang baru, bacaan sudah basi (> 5 menit) dan berkas tak berubah
       d.maju(30 * MENIT);
       const g2 = d.buat();
@@ -687,7 +709,7 @@ describe("GerbangKuota: jeda ambang BERTAHAN lintas restart (DB), dua nilai sakl
     const reset2 = RESET_S + 7 * 86_400;
     d.probe.efek = () => void d.tulis(65, 100, reset2);
     await d.g.gerbangMulai();
-    expect(d.status.jedaAmbangKuota()).toEqual({ resetsAtS: reset2, ambangMasuk: 60 });
+    expect(d.status.jedaAmbangKuota()).toMatchObject({ resetsAtS: reset2, ambangMasuk: 60 });
     const g2 = d.buat();
     d.maju(3 * 86_400_000);
     expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
@@ -775,5 +797,143 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
       gagal: 1,
       utilisasi: 90,
     });
+  });
+});
+
+describe("GerbangKuota: reboot saat jeda ambang (berkas bacaan hilang), galat DB, tak_terbaca persisten, pemantau paksa", () => {
+  const sahKontrak = (g: GerbangKuota, jedaManual = false) =>
+    jawabanSah("kuota", { ...g.ringkasan(), jedaManual }, 4);
+
+  it("restart + 7d.json hilang saat jeda ambang: ringkasan tetap sah kontrak (bacaan dari jeda tersimpan, umur sebenarnya) untuk kuota dan atur_ambang", async () => {
+    const d = dunia();
+    d.tulis(70, 1000);
+    await d.g.gerbangMulai();
+    d.maju(2 * 3600_000);
+    d.hilang(); // /run tmpfs: berkas lenyap
+    const g2 = d.buat();
+    const r = g2.ringkasan();
+    expect(r).toMatchObject({
+      terbaca: true,
+      status: "ambang",
+      utilisasiPersen: 70,
+      resetsAt: new Date(RESET_S * 1000).toISOString(),
+      umurBacaanMs: 2 * 3600_000 + 1000,
+    });
+    expect(sahKontrak(g2)).toBe(true);
+    // atur_ambang (menulis DB) juga menjawab bentuk sah
+    const k = await g2.aturAmbang(75, 1);
+    expect(jawabanSah("atur_ambang", { ...k, jedaManual: true }, 4)).toBe(true);
+    expect(k.ambangTersimpan).toBe(75);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(0);
+  });
+
+  it("restart + berkas hilang + SESUDAH reset (tanpa bacaan): tak_terbaca, tetap sah kontrak", async () => {
+    const d = dunia();
+    d.tulis(70, 1000);
+    await d.g.gerbangMulai();
+    d.maju(RESET_S * 1000 + 10_000 - d.sekarang());
+    d.hilang();
+    const g2 = d.buat();
+    expect(g2.ringkasan().status).toBe("tak_terbaca");
+    expect(sahKontrak(g2)).toBe(true);
+  });
+
+  it("N1: jeda tersimpan tak bisa dimuat → keadaan TAK DIKENAL menahan sesi baru tanpa probe; pulih saat DB kembali", async () => {
+    const d = dunia();
+    d.tulis(70, 1000);
+    await d.g.gerbangMulai(); // jeda tersimpan
+    let rusak = true;
+    const statusRusak = Object.create(d.status) as typeof d.status;
+    statusRusak.jedaAmbangKuota = () => {
+      if (rusak) throw new Error("db");
+      return d.status.jedaAmbangKuota();
+    };
+    d.maju(10 * MENIT);
+    d.tulis(10, 1000); // bacaan segar rendah: tanpa jeda tersimpan akan lolos (fail-open) — harus ditahan
+    const g2 = d.buat({ status: statusRusak });
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
+    expect(g2.ringkasan().status).toBe("tak_terbaca");
+    expect(sahKontrak(g2)).toBe(true);
+    expect(d.probe.n).toBe(0);
+    rusak = false;
+    // DB pulih: jeda tersimpan dimuat; masih sebelum reset → ambang
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+  });
+
+  it("N1: persist `masuk` gagal → dicoba ulang tiap terapkan sampai berhasil; audit masuk_ambang tepat satu", async () => {
+    const d = dunia();
+    let gagalLagi = 2;
+    const statusRusak = Object.create(d.status) as typeof d.status;
+    statusRusak.masukJedaAmbangKuota = (x) => {
+      if (gagalLagi-- > 0) throw new Error("db");
+      d.status.masukJedaAmbangKuota(x);
+    };
+    const g = d.buat({ status: statusRusak });
+    d.tulis(70, 1000);
+    await g.pantau(true);
+    expect(d.status.jedaAmbangKuota()).toBeNull(); // belum tersimpan
+    expect(await g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" }); // tetap ditahan di memori
+    await g.pantau(true); // percobaan ke-3 berhasil
+    expect(d.status.jedaAmbangKuota()).toMatchObject({ resetsAtS: RESET_S, ambangMasuk: 60 });
+    await g.pantau(true);
+    await g.pantau(true);
+    expect(d.kejadian().filter((k) => k === "masuk_ambang")).toHaveLength(1);
+    // restart sesudahnya memuat keadaan itu
+    expect(d.buat().ringkasan().status).toBe("ambang");
+  });
+
+  it("N8: tak_terbaca_masuk tidak diaudit ulang tiap restart; keluar tetap sekali", async () => {
+    const d = dunia();
+    d.hilang();
+    await d.g.pantau(true);
+    expect(d.kejadian()).toEqual(["tak_terbaca_masuk"]);
+    expect(d.status.takTerbacaKuota()).toBe(true);
+    for (let i = 0; i < 3; i++) {
+      const g = d.buat();
+      d.maju(UMUR_SEGAR_MS);
+      await g.pantau(true);
+    }
+    expect(d.kejadian()).toEqual(["tak_terbaca_masuk"]); // tanpa duplikat
+    const g = d.buat();
+    d.maju(UMUR_SEGAR_MS);
+    d.tulis(10, 100);
+    await g.pantau(true);
+    expect(d.kejadian()).toEqual(["tak_terbaca_masuk", "tak_terbaca_keluar"]);
+    expect(d.status.takTerbacaKuota()).toBe(false);
+    await d.buat().pantau(true);
+    expect(d.kejadian()).toHaveLength(2);
+  });
+
+  it("N6: pantau(true) melewati cache 60 dtk (pemantau mandiri tak tertunda sampai ±120 dtk); pantau() biasa tidak", async () => {
+    const d = dunia();
+    d.tulis(10, 100);
+    await d.g.pantau();
+    expect(d.baca.n).toBe(1);
+    d.maju(30_000);
+    await d.g.pantau();
+    expect(d.baca.n).toBe(1);
+    await d.g.pantau(true);
+    expect(d.baca.n).toBe(2);
+  });
+
+  it("N7: henti paksa gagal total (melempar) atau daftar unit gagal → audit henti_plafon TETAP ditulis dengan kegagalan", async () => {
+    for (const [nama, hentikan] of [
+      [
+        "melempar",
+        async () => {
+          throw new Error("systemctl");
+        },
+      ],
+      ["galatDaftar", async () => ({ dihentikan: 1, gagal: 0, galatDaftar: true })],
+    ] as const) {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat({ hentikanSemua: hentikan });
+      d.tulis(90, 1000);
+      await g.pantau(true);
+      const a = d.audit().find((x) => x.kejadian === "henti_plafon");
+      expect(a, nama).toMatchObject({ sebab: "daftar_unit_gagal", utilisasi: 90 });
+      expect(a?.gagal, nama).toBe(nama === "melempar" ? 2 : 0);
+    }
   });
 });

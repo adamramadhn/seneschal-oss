@@ -492,15 +492,12 @@ export class SiklusDaemon {
     else if (h.aksi === "halted") await this.pindah(h.task, { jenis: "halted", kode: h.kode });
   }
 
-  private async jadwalkan() {
-    // Riset ToS M5b: selama jeda batas laju tak ada sesi baru (antrean merge tetap: tanpa LLM).
-    if (this.jedaLajuSampai > this.jam()) {
-      if (this.jedaDicatat !== this.jedaLajuSampai) {
-        this.jedaDicatat = this.jedaLajuSampai;
-        this.catat({ kejadian: "jeda_batas_laju", sampai: this.jedaLajuSampai });
-      }
-      return;
-    }
+  /** Tabel slot (unit systemd + sesi proses ini) dan gerbang sumber daya, dibaca segar. */
+  private async bacaKeadaanSlot(): Promise<{
+    tabel: TabelSlot;
+    anomaliSlot: boolean;
+    sumberDaya: HasilGerbang;
+  }> {
     let tabel = new TabelSlot();
     let anomaliSlot = false;
     try {
@@ -524,6 +521,19 @@ export class SiklusDaemon {
     } catch {
       sumberDaya = { boleh: false, alasan: [] }; // galat gerbang/konfigurasi = tunda (U1)
     }
+    return { tabel, anomaliSlot, sumberDaya };
+  }
+
+  private async jadwalkan() {
+    // Riset ToS M5b: selama jeda batas laju tak ada sesi baru (antrean merge tetap: tanpa LLM).
+    if (this.jedaLajuSampai > this.jam()) {
+      if (this.jedaDicatat !== this.jedaLajuSampai) {
+        this.jedaDicatat = this.jedaLajuSampai;
+        this.catat({ kejadian: "jeda_batas_laju", sampai: this.jedaLajuSampai });
+      }
+      return;
+    }
+    let { tabel, anomaliSlot, sumberDaya } = await this.bacaKeadaanSlot();
     // #81 W1-lanjutan: alur pekerja/review yang spec/kontrak terakhirnya masih `waiting` tak dijadwalkan (tak
     // ada slot/jatah harian/coba terpakai); dinilai lagi tiap siklus sampai pemilik memutuskan.
     const alurSiap: TaskSiap[] = [];
@@ -567,7 +577,13 @@ export class SiklusDaemon {
       if (!g.boleh) {
         keputusan = putuskan(masukan({ boleh: false, alasan: g.sebab }));
         this.catatKuotaDitahan(g.sebab);
-      } else this.kuotaDicatat = undefined;
+      } else {
+        this.kuotaDicatat = undefined;
+        // Gerbang bisa memakan waktu (probe sampai ±2 menit, siklus ini terblokir selama itu: batas `BATAS_WAKTU_PROBE_MS`):
+        // tabel slot dan sumber daya dibaca ULANG dan keputusan dihitung ulang, bukan memakai yang basi.
+        ({ tabel, anomaliSlot, sumberDaya } = await this.bacaKeadaanSlot());
+        keputusan = putuskan(masukan({ boleh: true }));
+      }
     }
     for (const kp of keputusan) {
       if (kp.aksi !== "mulai") continue;

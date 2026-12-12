@@ -513,7 +513,14 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       // ini lalu stop semua unit sesi (cgroup, P5). Penahan sesi baru = jeda ambang (`GerbangKuota`).
       const hentikanSemua = async () => {
         const dibatalkan = siklus?.batalkanSesi("semua") ?? 0;
-        const kena = (await unitGerbang.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
+        // Daftar unit gagal dibaca: tetap kembalikan hasil (sesi proses ini sudah dibatalkan) + penanda galat,
+        // supaya audit `henti_plafon` tetap ditulis dengan kegagalan tercatat.
+        let kena: { slot: Slot; id: string }[];
+        try {
+          kena = (await unitGerbang.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
+        } catch {
+          return { dihentikan: dibatalkan, gagal: 0, galatDaftar: true };
+        }
         const hasil = await Promise.allSettled(
           kena.map((u) => penghenti.hentikan(u.slot, u.id, true)),
         );
@@ -635,7 +642,7 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
             if (pantauJalan) return;
             pantauJalan = true;
             gerbangKuota
-              .pantau()
+              .pantau(true)
               .catch(() => catat({ kejadian: "kuota_pantau_galat" }))
               .finally(() => {
                 pantauJalan = false;
