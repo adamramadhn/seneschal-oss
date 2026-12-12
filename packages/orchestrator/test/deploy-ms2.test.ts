@@ -143,38 +143,38 @@ describe("ms2: repo privat lain lewat env SENESCHAL_CEK_REPO_LAIN (cek 404 token
     }
   });
   it.each([
-    "tanpa-garis-miring",
-    "/repo",
-    "pemilik/",
-    "a/b/c",
-    "pem ilik/repo",
-    "pemilik/re po",
-    "pem_ilik/repo",
-    "pemilik/repo;ls",
-    "pemilik/$(id)",
-    "pemilik/repo\nlain/baris",
-    `${"a".repeat(40)}/repo`, // KP-1: owner 40 karakter
-    "-pemilik/repo", // KP-3: owner berawalan -
-    "pemilik-/repo", // KP-4: owner berakhiran -
-    "pem--ilik/repo", // KP-5: owner memuat --
-    `a/${"r".repeat(101)}`, // KP-7: nama repo 101 karakter
-    "pemilik/.", // KP-9: nama repo .
-    "pemilik/..", // KP-10: nama repo ..
-  ])("format tidak valid %j → GAGAL tanpa mencetak nilainya (KP-12, KP-13, KP-15)", (v) => {
+    ["KP-13", "tanpa-garis-miring"],
+    ["KP-13", "/repo"],
+    ["KP-13", "pemilik/"],
+    ["KP-13", "a/b/c"],
+    ["KP-13", "pem ilik/repo"],
+    ["KP-13", "pemilik/re po"],
+    ["KP-13", "pem_ilik/repo"],
+    ["KP-13", "pemilik/repo;ls"],
+    ["KP-13", "pemilik/$(id)"],
+    ["KP-13", "pemilik/repo\nlain/baris"],
+    ["KP-1", `${"a".repeat(40)}/repo`], // owner 40 karakter
+    ["KP-3", "-pemilik/repo"], // owner berawalan -
+    ["KP-4", "pemilik-/repo"], // owner berakhiran -
+    ["KP-5", "pem--ilik/repo"], // owner memuat --
+    ["KP-7", `a/${"r".repeat(101)}`], // nama repo 101 karakter
+    ["KP-9", "pemilik/."], // nama repo .
+    ["KP-10", "pemilik/.."], // nama repo ..
+  ])("%s: format tidak valid %j → GAGAL tanpa mencetak nilainya (KP-12, KP-15)", (_kp, v) => {
     const r = fn("cek_repo_lain", { SENESCHAL_CEK_REPO_LAIN: v });
     expect(r.status).toBe(99);
     expect(r.out).toMatch(/^GAGAL: SENESCHAL_CEK_REPO_LAIN bukan format owner\/nama/);
     expect(r.out).not.toContain(v);
   });
   it.each([
-    LAIN,
-    "A-1/x.y_z-9",
-    "a/.hidden",
-    "a/...", // KP-11: diawali titik tetapi bukan . atau ..
-    "a/repo", // KP-6: owner satu karakter
-    `${"a".repeat(39)}/repo`, // KP-2: owner tepat 39 karakter
-    `a/${"r".repeat(100)}`, // KP-8: nama repo tepat 100 karakter
-  ])("format valid %s lolos (KP-13, KP-15)", (v) => {
+    ["KP-13", LAIN],
+    ["KP-13", "A-1/x.y_z-9"],
+    ["KP-11", "a/.hidden"], // diawali titik tetapi bukan . atau ..
+    ["KP-11", "a/..."],
+    ["KP-6", "a/repo"], // owner satu karakter
+    ["KP-2", `${"a".repeat(39)}/repo`], // owner tepat 39 karakter
+    ["KP-8", `a/${"r".repeat(100)}`], // nama repo tepat 100 karakter
+  ])("%s: format valid %s lolos (KP-15)", (_kp, v) => {
     const r = fn("cek_repo_lain", { SENESCHAL_CEK_REPO_LAIN: v });
     expect(r.status).toBe(0);
     expect(r.out).toBe("");
