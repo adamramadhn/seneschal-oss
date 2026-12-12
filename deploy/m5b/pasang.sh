@@ -403,7 +403,7 @@ m5() {
   # 3) Validasi definitif: fungsi urai titik masuk dari kode yang AKAN dipasang, env persis drop-in, uid sekali
   #    pakai tanpa jaringan.
   set --
-  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP AMBANG_MINGGUAN_MAKS PROBE_PER_HARI; do
+  for k in REPO PROJECT AKUN_GITHUB CAIRN_MC2 SESI_PER_HARI WORKFLOW_CI PWA_USER PWA_CGROUP AMBANG_MINGGUAN_MAKS PROBE_PER_HARI LEPAS_BILA_AMBANG_DINAIKKAN; do
     eval "v=\${K_$k}"
     [ -z "$v" ] || set -- "$@" -E "SENESCHAL_$k=$v"
   done

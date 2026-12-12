@@ -27,13 +27,9 @@ export type StatusKuota = "normal" | "ambang" | "tak_terbaca";
 export type SebabTahanKuota = "KUOTA_AMBANG" | "KUOTA_TAK_TERBACA";
 export type HasilGerbangKuota = { boleh: true } | { boleh: false; sebab: SebabTahanKuota };
 
-/**
- * Saklar tafsiran: ambang DINAIKKAN pemilik di atas utilisasi segar → jeda ambang langsung dilepas (sebab
- * `ambang_diubah`), dan probe boleh sebelum `resetsAt` bila bacaan terakhir sudah di bawah ambang baru. Satu-satunya
- * tempat logikanya: `lepasBilaAmbangDinaikkan` dan `bolehProbeSebelumReset`; `false` mematikan keduanya
- * (jeda ambang baru lepas lewat reset jendela).
- */
-export const LEPAS_BILA_AMBANG_DINAIKKAN = true;
+/** Backoff probe sesudah probe gagal: 1, 2, 4, 8 ... menit, plafon 60 menit; direset oleh probe yang berhasil. */
+export const BACKOFF_PROBE_DASAR_MS = 60_000;
+export const BACKOFF_PROBE_MAKS_MS = 60 * 60_000;
 
 export interface RingkasanKuota {
   terbaca: boolean;
@@ -54,14 +50,31 @@ export interface OpsiGerbangKuota {
   jam: () => number;
   /** Plafon root (1..100). */
   plafon: number;
-  status: Pick<StatusDaemon, "ambangKuota" | "aturAmbangKuota" | "catatAuditKuota">;
+  status: Pick<
+    StatusDaemon,
+    | "ambangKuota"
+    | "aturAmbangKuota"
+    | "catatAuditKuota"
+    | "jedaAmbangKuota"
+    | "masukJedaAmbangKuota"
+    | "perbaruiJedaAmbangKuota"
+    | "keluarJedaAmbangKuota"
+  >;
+  /**
+   * TAFSIRAN (root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN`, bawaan `false`): `true` = ambang DINAIKKAN di atas
+   * utilisasi segar melepas jeda ambang (sebab `ambang_diubah`) dan mengizinkan probe sebelum `resetsAt`;
+   * `false` = tak pernah (jeda hanya lepas oleh bacaan sesudah `resetsAt`).
+   */
+  lepasBilaAmbangDinaikkan?: boolean;
+  /** Slot `plan` bebas (tak ada perencana berjalan/unit)? Tak bebas → probe ditunda tanpa anggaran/kegagalan. */
+  slotProbeBebas?: () => Promise<boolean>;
   anggaran: Pick<PenghitungProbe, "catatProbe" | "sisa" | "maks">;
   /** Luncurkan SATU probe dan tunggu selesai (keluarannya tak dipakai). Tanpa = tak ada probe. */
   probe?: () => Promise<void>;
   /** Jumlah sesi yang sedang berjalan (proses ini + unit systemd). */
   jumlahBerjalan: () => Promise<number>;
-  /** Henti paksa semua sesi (jalur `henti_paksa`: batalkan sesi proses ini + stop unit); kembalian = jumlah. */
-  hentikanSemua: () => Promise<number>;
+  /** Henti paksa semua sesi (jalur `henti_paksa`: batalkan sesi proses ini + stop unit): berhasil vs gagal. */
+  hentikanSemua: () => Promise<{ dihentikan: number; gagal: number }>;
   catat?: (k: Record<string, unknown>) => void;
 }
 
@@ -75,7 +88,23 @@ export class GerbangKuota {
   private sedangProbe = false;
   private sedangHenti = false;
 
-  constructor(private readonly o: OpsiGerbangKuota) {}
+  /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
+  private probeGagal = 0;
+  private probeBolehMs = 0;
+
+  constructor(private readonly o: OpsiGerbangKuota) {
+    // Jeda ambang bertahan lintas restart (deploy/crash/OOM/reboot): dimuat dari DB, tanpa audit ganda.
+    try {
+      this.jedaAmbang = o.status.jedaAmbangKuota();
+    } catch {
+      this.jedaAmbang = null;
+      this.catat({ kejadian: "kuota_jeda_tak_termuat" });
+    }
+  }
+
+  private get lepasDinaikkan(): boolean {
+    return this.o.lepasBilaAmbangDinaikkan === true;
+  }
 
   /** Plafon root (1..100). */
   get plafon(): number {
@@ -91,7 +120,14 @@ export class GerbangKuota {
   /** Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang. */
   private audit(
     kejadian: KejadianAuditKuota,
-    d: { lama?: number; baru?: number; utilisasi?: number; jumlah?: number; sebab?: string },
+    d: {
+      lama?: number;
+      baru?: number;
+      utilisasi?: number;
+      jumlah?: number;
+      gagal?: number;
+      sebab?: string;
+    },
   ): void {
     this.catat({ kejadian: `kuota_${kejadian}`, ...d });
     try {
@@ -156,17 +192,48 @@ export class GerbangKuota {
     return b && persenKuota(b.utilisasi) >= this.ambangEfektif() ? "ambang" : "normal";
   }
 
+  /** Persist + audit dalam satu transaksi; gagal tulis → jeda TETAP (gagal-tertutup). */
   private lepasAmbang(sebab: string, persen: number, ambang: number): void {
+    try {
+      this.o.status.keluarJedaAmbangKuota({ utilisasi: persen, ambang, sebab });
+    } catch {
+      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "keluar" });
+      return;
+    }
     this.jedaAmbang = null;
-    this.audit("keluar_ambang", { utilisasi: persen, baru: ambang, sebab });
+    this.catat({ kejadian: "kuota_keluar_ambang", utilisasi: persen, baru: ambang, sebab });
+  }
+
+  private masukAmbang(b: BacaanKuota, persen: number, ambang: number): void {
+    this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
+    try {
+      this.o.status.masukJedaAmbangKuota({
+        resetsAtS: b.resetsAt,
+        ambangMasuk: ambang,
+        utilisasi: persen,
+      });
+    } catch {
+      // Tetap ditahan di memori (gagal-tertutup); setelah restart keadaan dihitung ulang dari bacaan.
+      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "masuk" });
+    }
+    this.catat({ kejadian: "kuota_masuk_ambang", utilisasi: persen, baru: ambang });
+  }
+
+  private jendelaBaru(resetsAtS: number, ambang: number): void {
+    this.jedaAmbang = { resetsAtS, ambangMasuk: ambang };
+    try {
+      this.o.status.perbaruiJedaAmbangKuota({ resetsAtS, ambangMasuk: ambang });
+    } catch {
+      this.catat({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "perbarui" });
+    }
   }
 
   /**
-   * TAFSIRAN YANG PERLU DIKONFIRMASI pemilik (saklar `LEPAS_BILA_AMBANG_DINAIKKAN`): ambang dinaikkan di atas
+   * TAFSIRAN (opsi `lepasBilaAmbangDinaikkan`, root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN`, bawaan mati): ambang dinaikkan di atas
    * utilisasi SEGAR → jeda ambang dilepas seketika (sebab `ambang_diubah`) tanpa menunggu `resetsAt`.
    */
   private lepasBilaAmbangDinaikkan(now: number): void {
-    if (!LEPAS_BILA_AMBANG_DINAIKKAN || !this.jedaAmbang || !this.terbaik) return;
+    if (!this.lepasDinaikkan || !this.jedaAmbang || !this.terbaik) return;
     if (!this.segar(now) || this.takTerbacaMentah(now)) return;
     const persen = persenKuota(this.terbaik.utilisasi);
     const ambang = this.ambangEfektif();
@@ -180,7 +247,7 @@ export class GerbangKuota {
    * probe. Bila bacaan terakhir sudah DI BAWAH ambang (efektif) sekarang, jeda mungkin basi → probe diizinkan.
    */
   private bolehProbeSebelumReset(): boolean {
-    if (!LEPAS_BILA_AMBANG_DINAIKKAN || !this.terbaik || !this.jedaAmbang) return false;
+    if (!this.lepasDinaikkan || !this.terbaik || !this.jedaAmbang) return false;
     const ambang = this.ambangEfektif();
     return ambang > this.jedaAmbang.ambangMasuk && persenKuota(this.terbaik.utilisasi) < ambang;
   }
@@ -197,21 +264,18 @@ export class GerbangKuota {
     const b = this.terbaik;
     if (!b || this.takTerbacaMentah(now)) return;
     const persen = persenKuota(b.utilisasi);
-    const ambang = this.ambangEfektif();
+    // Plafon DULU, sebelum membaca ambang dari DB: galat DB tak boleh melewatkan henti paksa.
     if (persen >= this.o.plafon) await this.hentiPlafon(persen);
+    const ambang = this.ambangEfektif();
     if (this.jedaAmbang === null) {
-      if (persen >= ambang) {
-        this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
-        this.audit("masuk_ambang", { utilisasi: persen, baru: ambang });
-      }
+      if (persen >= ambang) this.masukAmbang(b, persen, ambang);
       return;
     }
     const resetMs = this.jedaAmbang.resetsAtS * 1000;
     if (b.dibaca > resetMs) {
-      // Bacaan SESUDAH resetsAt yang dicatat saat masuk: satu-satunya jalan lepas (selain saklar ambang).
+      // Bacaan SESUDAH resetsAt yang dicatat saat masuk: satu-satunya jalan lepas (selain opsi ambang dinaikkan).
       if (persen < ambang) this.lepasAmbang("reset", persen, ambang);
-      else if (b.resetsAt > this.jedaAmbang.resetsAtS)
-        this.jedaAmbang = { resetsAtS: b.resetsAt, ambangMasuk: ambang };
+      else if (b.resetsAt > this.jedaAmbang.resetsAtS) this.jendelaBaru(b.resetsAt, ambang);
     } else {
       this.lepasBilaAmbangDinaikkan(now);
     }
@@ -230,11 +294,12 @@ export class GerbangKuota {
     try {
       const n = await this.o.jumlahBerjalan();
       if (n < 1) return;
-      const dihenti = await this.o.hentikanSemua();
+      const h = await this.o.hentikanSemua();
       this.audit("henti_plafon", {
         utilisasi: persen,
         baru: this.o.plafon,
-        jumlah: Math.max(n, dihenti),
+        jumlah: h.dihentikan,
+        gagal: h.gagal,
       });
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
@@ -280,6 +345,17 @@ export class GerbangKuota {
   private async cobaProbe(): Promise<void> {
     const probe = this.o.probe;
     if (!probe || this.sedangProbe) return;
+    const kini = this.o.jam();
+    // Backoff sesudah probe gagal: tanpa anggaran, tanpa hitungan gagal baru.
+    if (kini < this.probeBolehMs) {
+      this.catat({ kejadian: "kuota_probe_ditunda", sebab: "backoff" });
+      return;
+    }
+    // Slot `plan` dipegang perencana: probe TIDAK merebutnya; tanpa anggaran dan tanpa dihitung gagal.
+    if (this.o.slotProbeBebas && !(await this.o.slotProbeBebas())) {
+      this.catat({ kejadian: "kuota_probe_ditunda", sebab: "slot_dipakai" });
+      return;
+    }
     // Anggaran dicatat SEBELUM peluncuran; habis/rusak → tak ada probe (bacaan menua → tak terbaca).
     if (!this.o.anggaran.catatProbe()) {
       this.catat({ kejadian: "kuota_probe_ditolak", sebab: "anggaran_habis" });
@@ -287,9 +363,11 @@ export class GerbangKuota {
     }
     this.sedangProbe = true;
     const sebelum = this.terbaik?.dibaca ?? 0;
+    let galat = false;
     try {
       await probe();
     } catch {
+      galat = true;
       this.catat({ kejadian: "kuota_probe_galat" });
     } finally {
       this.sedangProbe = false;
@@ -298,6 +376,15 @@ export class GerbangKuota {
     const lebihBaru = this.terbaik !== null && this.terbaik.dibaca > sebelum;
     // Galat baca sudah dihitung `baca`; baca sah tetapi tak lebih baru = percobaan gagal tersendiri.
     if (hasil === "ok" && !lebihBaru) this.gagal++;
+    if (lebihBaru && !galat) {
+      this.probeGagal = 0;
+      this.probeBolehMs = 0;
+    } else {
+      this.probeGagal++;
+      this.probeBolehMs =
+        this.o.jam() +
+        Math.min(BACKOFF_PROBE_MAKS_MS, BACKOFF_PROBE_DASAR_MS * 2 ** (this.probeGagal - 1));
+    }
     this.catat({ kejadian: "kuota_probe", lebihBaru });
   }
 

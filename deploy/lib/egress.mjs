@@ -220,15 +220,16 @@ const H_KUOTA_UTILISASI = "anthropic-ratelimit-unified-7d-utilization";
 const H_KUOTA_RESET = "anthropic-ratelimit-unified-7d-reset";
 const H_KUOTA_STATUS = "anthropic-ratelimit-unified-7d-status";
 /** Pecahan desimal ketat (mis. `0.71`); tanpa eksponen, tanda, spasi, atau nol di depan berlebih. */
-const RE_UTILISASI = /^[01](?:\.[0-9]{1,9})?$/;
-/** Epoch detik bulat 10-11 digit; rentang waras dicek terpisah. */
+const RE_UTILISASI = /^[0-9]{1,3}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?$/;
+const UTILISASI_PANJANG_MAKS = 32;
+/** Epoch detik bulat 10-11 digit; rentang terhadap jam baca dicek terpisah. */
 const RE_RESET = /^[1-9][0-9]{9,10}$/;
 const RE_STATUS_KUOTA = /^[a-z][a-z_]{0,31}$/;
 /** Pecahan > 1 bisa muncul saat melebihi jatah; di atas ini = bukan bacaan sah. */
 export const UTILISASI_MAKS = 1.5;
-/** Epoch detik waras: 2020-09-13 .. 2100-01-01. */
-export const RESET_MIN = 1_600_000_000;
-export const RESET_MAKS = 4_102_444_800;
+/** `resetsAt` wajib dalam [dibaca − 1 hari, dibaca + 8 hari] (jendela 7 hari). */
+export const RESET_LEWAT_MAKS_S = 86_400;
+export const RESET_DEPAN_MAKS_S = 8 * 86_400;
 
 /**
  * Bacaan kuota 7 hari dari header jawaban hulu, atau `null`. WAJIB ada dan sah KEDUANYA: utilisasi (pecahan
@@ -239,12 +240,18 @@ export function bacaKuota7d(headers, dibacaMs) {
   const u = headers?.[H_KUOTA_UTILISASI];
   const r = headers?.[H_KUOTA_RESET];
   if (typeof u !== "string" || typeof r !== "string") return null;
-  if (!RE_UTILISASI.test(u) || !RE_RESET.test(r)) return null;
+  if (u.length > UTILISASI_PANJANG_MAKS || !RE_UTILISASI.test(u) || !RE_RESET.test(r)) return null;
+  // Format nyata bisa `1e-05` atau `0.30000000000000004`: `Number()` atas string berbatas panjang + regex numerik.
   const utilisasi = Number(u);
   const resetsAt = Number(r);
-  if (!(utilisasi >= 0 && utilisasi <= UTILISASI_MAKS)) return null;
-  if (!(resetsAt >= RESET_MIN && resetsAt <= RESET_MAKS)) return null;
+  if (!Number.isFinite(utilisasi) || !(utilisasi >= 0 && utilisasi <= UTILISASI_MAKS)) return null;
   if (!Number.isSafeInteger(dibacaMs) || dibacaMs <= 0) return null;
+  if (
+    !Number.isSafeInteger(resetsAt) ||
+    resetsAt < dibacaMs / 1000 - RESET_LEWAT_MAKS_S ||
+    resetsAt > dibacaMs / 1000 + RESET_DEPAN_MAKS_S
+  )
+    return null;
   const s = headers[H_KUOTA_STATUS];
   return {
     versi: 1,

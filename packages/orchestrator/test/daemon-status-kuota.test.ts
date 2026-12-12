@@ -43,6 +43,7 @@ describe("StatusDaemon: ambang kuota tersimpan + audit_kuota (tambahan aditif, t
         baru: 10,
         utilisasi: null,
         jumlah: null,
+        gagal: null,
         peerUid: null,
         sebab: null,
       },
@@ -152,5 +153,46 @@ describe("StatusDaemon: ambang kuota tersimpan + audit_kuota (tambahan aditif, t
     db.close();
     expect(s.ambangKuota()).toBe(60);
     s.tutup();
+  });
+
+  it("jeda ambang tersimpan: masuk/keluar bersama audit dalam SATU transaksi; bertahan lintas buka-tutup DB", () => {
+    const d = dirSementara();
+    siapkanDirStatus(d);
+    const a = StatusDaemon.buka(d);
+    expect(a.jedaAmbangKuota()).toBeNull();
+    a.masukJedaAmbangKuota({ resetsAtS: 1_800_000_000, ambangMasuk: 60, utilisasi: 65.5 });
+    a.perbaruiJedaAmbangKuota({ resetsAtS: 1_800_600_000, ambangMasuk: 70 });
+    a.tutup();
+    const b = StatusDaemon.buka(d);
+    expect(b.jedaAmbangKuota()).toEqual({ resetsAtS: 1_800_600_000, ambangMasuk: 70 });
+    b.keluarJedaAmbangKuota({ utilisasi: 3, ambang: 70, sebab: "reset" });
+    expect(b.jedaAmbangKuota()).toBeNull();
+    expect(b.daftarAuditKuota(10).map((x) => [x.kejadian, x.sebab])).toEqual([
+      ["keluar_ambang", "reset"],
+      ["masuk_ambang", null],
+    ]);
+    // transaksi: sebab tak sah → ditolak sebelum menulis; jeda tak hilang
+    b.masukJedaAmbangKuota({ resetsAtS: 1_800_000_000, ambangMasuk: 60, utilisasi: 61 });
+    expect(() => b.keluarJedaAmbangKuota({ utilisasi: 3, ambang: 60, sebab: "ada spasi" })).toThrow(
+      kode("STATUS_MASUKAN_TIDAK_VALID"),
+    );
+    expect(b.jedaAmbangKuota()).not.toBeNull();
+    for (const salah of [
+      { resetsAtS: 0, ambangMasuk: 60, utilisasi: 1 },
+      { resetsAtS: 5, ambangMasuk: 0, utilisasi: 1 },
+      { resetsAtS: 5, ambangMasuk: 101, utilisasi: 1 },
+      { resetsAtS: 5, ambangMasuk: 60, utilisasi: Number.NaN },
+    ])
+      expect(() => b.masukJedaAmbangKuota(salah)).toThrow(kode("STATUS_MASUKAN_TIDAK_VALID"));
+    b.tutup();
+  });
+
+  it("henti_plafon mencatat berhasil (jumlah) dan gagal", () => {
+    const s = StatusDaemon.memori();
+    s.catatAuditKuota({ kejadian: "henti_plafon", jumlah: 2, gagal: 1, utilisasi: 90, baru: 80 });
+    expect(s.daftarAuditKuota(1)[0]).toMatchObject({ jumlah: 2, gagal: 1 });
+    expect(() => s.catatAuditKuota({ kejadian: "henti_plafon", gagal: -1 })).toThrow(
+      kode("STATUS_MASUKAN_TIDAK_VALID"),
+    );
   });
 });

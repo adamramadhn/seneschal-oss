@@ -215,7 +215,7 @@ Semua kunci wajib; kunci lain apa pun → `JAWABAN_TIDAK_VALID`.
 - `normal`: bacaan terbaca dan utilisasi < ambang efektif. Sesi baru diizinkan (bila gerbang lain mengizinkan).
 - `ambang`: utilisasi ≥ ambang efektif (atau jeda ambang masih berlaku): sesi **baru** ditahan, sesi berjalan boleh
   selesai. Dilepas hanya oleh bacaan SESUDAH `resetsAt` yang dicatat saat masuk dan menunjukkan utilisasi < ambang
-  (atau, tafsiran yang perlu dikonfirmasi: ambang dinaikkan di atas utilisasi segar). Selama ditahan dan sebelum
+  (atau, hanya bila root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN=1`, bawaan mati: ambang dinaikkan di atas utilisasi segar). Jeda ambang bertahan lintas restart daemon. Selama ditahan dan sebelum
   `resetsAt`, daemon tidak memprobe.
 - `tak_terbaca`: 3 percobaan beruntun gagal memperoleh bacaan segar, bacaan baik terakhir > 5 menit, isi berkas tak
   sah, atau belum pernah ada bacaan. Sesi baru ditahan (gagal-tertutup) **tanpa kunci manual**.
@@ -232,7 +232,7 @@ Semua kunci wajib; kunci lain apa pun → `JAWABAN_TIDAK_VALID`.
   (SO_PEERCRED + cgroup) identik dengan op lain. `kuota` (baca) hanya terkena laju umum.
 - Daemon mencatat audit append-only (DB) + baris journal: nilai lama, baru, dan uid peer (tanpa rahasia).
 - Mengubah ambang bisa langsung mengubah status: diturunkan di bawah utilisasi → `ambang`; dinaikkan di atas utilisasi
-  segar saat `ambang` → `normal` (tafsiran, dapat dimatikan di daemon). PWA membaca `status` dari jawaban.
+  segar saat `ambang` → `normal` (tafsiran; hanya bila root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN=1`, bawaan mati). PWA membaca `status` dari jawaban.
 - Hasil tak pasti (`BATAS_WAKTU`, `GAGAL_INTERNAL`, `JAWABAN_TIDAK_VALID`): baca `kuota` lagi, jangan ulang otomatis.
   `ARG_TIDAK_VALID`, `AMBANG_DI_ATAS_PLAFON`, `LAJU_TERLAMPAUI` = hasil pasti (tak ada yang diubah).
 

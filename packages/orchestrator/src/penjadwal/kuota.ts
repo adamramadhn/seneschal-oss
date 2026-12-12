@@ -21,8 +21,9 @@ export const GAGAL_BERUNTUN_MAKS = 3;
 /** `dibaca` lebih dari ini di masa depan (jam egress ≠ jam daemon) = berkas tak dipercaya. */
 export const MASA_DEPAN_MAKS_MS = 60_000;
 export const UTILISASI_KUOTA_MAKS = 1.5;
-export const RESET_KUOTA_MIN = 1_600_000_000;
-export const RESET_KUOTA_MAKS = 4_102_444_800;
+/** `resetsAt` wajib dalam [dibaca − 1 hari, dibaca + 8 hari] (jendela 7 hari; selain itu bacaan tak sah). */
+export const RESET_LEWAT_MAKS_S = 86_400;
+export const RESET_DEPAN_MAKS_S = 8 * 86_400;
 
 export interface BacaanKuota {
   /** Pecahan 0..1.5 (bukan persen). */
@@ -74,18 +75,18 @@ export function validasiIsiKuota(x: unknown, sekarangMs: number): BacaanKuota {
     utilisasi > UTILISASI_KUOTA_MAKS
   )
     throw tolak("utilisasi di luar rentang");
-  if (
-    typeof resetsAt !== "number" ||
-    !Number.isSafeInteger(resetsAt) ||
-    resetsAt < RESET_KUOTA_MIN ||
-    resetsAt > RESET_KUOTA_MAKS
-  )
-    throw tolak("resetsAt di luar rentang");
   if (status !== null && !(typeof status === "string" && RE_STATUS.test(status)))
     throw tolak("status tak sah");
   if (typeof dibaca !== "number" || !Number.isSafeInteger(dibaca) || dibaca <= 0)
     throw tolak("dibaca tak sah");
   if (dibaca > sekarangMs + MASA_DEPAN_MAKS_MS) throw tolak("dibaca di masa depan");
+  if (
+    typeof resetsAt !== "number" ||
+    !Number.isSafeInteger(resetsAt) ||
+    resetsAt < dibaca / 1000 - RESET_LEWAT_MAKS_S ||
+    resetsAt > dibaca / 1000 + RESET_DEPAN_MAKS_S
+  )
+    throw tolak("resetsAt di luar rentang terhadap dibaca");
   return { utilisasi, resetsAt, status, dibaca };
 }
 

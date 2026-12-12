@@ -369,7 +369,10 @@ describe("m5b: pasang.sh", () => {
     // 20-konfig.conf. Maka m6 sengaja TIDAK membaca kunci itu; tahap m5 yang menuliskannya.
     expect(tahap("m6")).not.toContain("AMBANG_MINGGUAN");
     expect(tahap("m6")).not.toContain("PROBE_PER_HARI");
-    expect(tahap("m5")).toContain("AMBANG_MINGGUAN_MAKS PROBE_PER_HARI");
+    expect(tahap("m5")).toContain(
+      "AMBANG_MINGGUAN_MAKS PROBE_PER_HARI LEPAS_BILA_AMBANG_DINAIKKAN",
+    );
+    expect(tahap("m6")).not.toContain("LEPAS_BILA");
     expect(t).toContain("ambang=${4:-40}");
     const val = t.slice(t.indexOf("  ambang=${4:-40}"), t.indexOf('  echo "ambang cadangan'));
     for (const [v, ok] of [
@@ -922,6 +925,7 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       "PWA_CGROUP=/system.slice/hermes-client.service",
       "AMBANG_MINGGUAN_MAKS=90",
       "PROBE_PER_HARI=12",
+      "LEPAS_BILA_AMBANG_DINAIKKAN=1",
     );
     expect(r.out).toBe(
       [
@@ -934,6 +938,7 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
         'Environment="SENESCHAL_PWA_CGROUP=/system.slice/hermes-client.service"',
         'Environment="SENESCHAL_AMBANG_MINGGUAN_MAKS=90"',
         'Environment="SENESCHAL_PROBE_PER_HARI=12"',
+        'Environment="SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN=1"',
         "",
       ].join("\n"),
     );
@@ -979,6 +984,7 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       "AMBANG_MINGGUAN_MAKS",
       ["1", "80", "100", "101", "0", "08", "-1", "1e2", "80.5", "1000", "99999", "abc", "8 0"],
     ],
+    ["LEPAS_BILA_AMBANG_DINAIKKAN", ["0", "1", "2", "01", "true", "-1", ""]],
     ["PROBE_PER_HARI", ["0", "24", "1000", "1001", "024", "-1", "1e3", "2.5", "99999", "x"]],
     ["WORKFLOW_CI", ["ci.yml", "a", ".ci", "a/b", "c".repeat(100), "c".repeat(101)]],
     ["PWA_USER", ["hermes-pwa", "_x", "Hermes", "1abc", "a".repeat(32), "a".repeat(33)]],

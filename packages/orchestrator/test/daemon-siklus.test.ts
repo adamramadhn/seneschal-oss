@@ -1135,7 +1135,7 @@ describe("kuota mingguan di siklus (fail-closed, ambang, plafon): gerbang sebelu
         },
       }),
       jumlahBerjalan: async () => ref.siklus?.berjalan().length ?? 0,
-      hentikanSemua: async () => ref.siklus?.batalkanSesi("semua") ?? 0,
+      hentikanSemua: async () => ({ dihentikan: ref.siklus?.batalkanSesi("semua") ?? 0, gagal: 0 }),
     });
     return {
       g,

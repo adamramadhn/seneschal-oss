@@ -49,6 +49,7 @@ function systemd(o: {
 }) {
   const argv: string[][] = [];
   let sisa = 0;
+  let jumlahStart = 0;
   const f = async (a: readonly string[]): Promise<HasilSystemctl> => {
     argv.push([...a]);
     if (a[0] === "list-units") {
@@ -64,7 +65,7 @@ function systemd(o: {
         sisa = 1;
         return { kode: null, stdout: "" };
       }
-      sisa = o.polls ?? 2;
+      sisa = ++jumlahStart > 1 ? 1 : (o.polls ?? 2);
       const t = (x: unknown) => `${JSON.stringify(x)}\n`;
       appendFileSync(
         join(o.log, `${id}.stream.jsonl`),
@@ -535,6 +536,25 @@ describe("peluncur probe kuota: unit slot plan yang ada, jenis `probe`, prompt/m
       ["--no-ask-password", "start", "--", unit],
       ["--no-ask-password", "start", "--", unit], // start kedua: wrapper keluar 0, pasca menghapus pohon
     ]);
+  });
+
+  it("jalur timeout: pohon probe tetap diakhiri (masuk/akhir + start kedua), hasil batas_waktu", async () => {
+    const l = lingkungan();
+    const s = systemd({ log: l.log, polls: 1_000_000 });
+    const h = await buat(l, s).jalankan(spekProbe(l, { batasWaktuMs: 5 }));
+    expect(h).toMatchObject({ jenis: "batas_waktu" });
+    const masuk = join(l.spool, "sesi", UUID_A, "masuk");
+    expect(existsSync(join(masuk, "akhir"))).toBe(true);
+    expect(s.argv.filter((a) => a.includes("start"))).toHaveLength(2);
+  });
+
+  it("jalur start gagal: sisa pohon milik daemon dihapus (tak menggantung), tanpa start kedua", async () => {
+    const l = lingkungan();
+    const s = systemd({ log: l.log, startGagal: true });
+    const h = await buat(l, s).jalankan(spekProbe(l));
+    expect(h).toEqual({ jenis: "spawn_gagal", alasan: "SYSTEMCTL_GAGAL" });
+    expect(existsSync(join(l.spool, "sesi", UUID_A))).toBe(false);
+    expect(s.argv.filter((a) => a.includes("start"))).toHaveLength(1);
   });
 
   it("jalankan() tak bisa dipakai di slot selain plan; argumen/prompt buatan daemon ditolak ARGUMEN_TIDAK_VALID (tak ada start)", async () => {

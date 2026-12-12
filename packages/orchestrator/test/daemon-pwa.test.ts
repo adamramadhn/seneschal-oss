@@ -679,7 +679,7 @@ describe("PenyediaPwaDaemon v4: kuota + atur_ambang", () => {
       status,
       anggaran: new PenghitungProbe(w.d, 24, () => new Date(T0)),
       jumlahBerjalan: async () => 0,
-      hentikanSemua: async () => 0,
+      hentikanSemua: async () => ({ dihentikan: 0, gagal: 0 }),
     });
     const p = new PenyediaPwaDaemon({ ...w.opsi, kuota: gerbang });
     return { ...w, p, gerbang, status };

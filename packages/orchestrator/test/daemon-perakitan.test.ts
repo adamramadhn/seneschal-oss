@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buatPeluncurSystemd,
   bukaStatusDaemon,
@@ -99,6 +99,7 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
       pwaUser: "hermes-pwa",
       ambangMaks: 80,
       probePerHari: 24,
+      lepasBilaAmbangDinaikkan: false,
     });
     expect(
       uraiKonfigPerakitan({
@@ -118,6 +119,7 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
       pwaCgroup: "/system.slice/hermes-client.service",
       ambangMaks: 80,
       probePerHari: 24,
+      lepasBilaAmbangDinaikkan: false,
     });
     expect(
       uraiKonfigPerakitan({
@@ -133,6 +135,19 @@ describe("perakitan produksi (M5b-5): konfigurasi, ruang spool Z18, gagal-tertut
         SENESCHAL_PROBE_PER_HARI: "1000",
       }),
     ).toMatchObject({ ambangMaks: 1, probePerHari: 1000 });
+    expect(
+      uraiKonfigPerakitan({
+        SENESCHAL_AKUN_GITHUB: "a",
+        SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN: "1",
+      }),
+    ).toMatchObject({ lepasBilaAmbangDinaikkan: true });
+    for (const v of ["2", "true", "", "01", " 1"])
+      expect(() =>
+        uraiKonfigPerakitan({
+          SENESCHAL_AKUN_GITHUB: "a",
+          SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN: v,
+        }),
+      ).toThrow(kode("KONFIG_DAEMON_TIDAK_VALID"));
     for (const env of [
       {},
       { SENESCHAL_AKUN_GITHUB: "-salah" },
@@ -564,6 +579,90 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       } finally {
         st.tutup();
       }
+    }
+  });
+
+  it("perencana memegang slot plan (unit aktif): probe ditunda tanpa anggaran; sesi baru ditahan", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    let probe = 0;
+    const catatan: Apa[] = [];
+    try {
+      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      new PenghitungHarian(status, 7).reset();
+      new KendaliJeda(status).lanjut();
+      const r = await perakitanProduksi({
+        ...l,
+        bacaKuota: () => ({
+          utilisasi: 0.1,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca: Date.now() - 180_000,
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        peluncurProbe: {
+          jalankan: async () => (probe++, { jenis: "keluar", kode: 0, sinyal: null }),
+        },
+        timpa: {
+          unit: { daftarUnitAktif: async () => [`seneschal-sesi-plan@${UUID_A}.service`] },
+          kirimCairn: (async () => []) as Apa,
+          catat: (x) => void catatan.push(x),
+        },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      await r.siklus.langkah();
+      expect(probe).toBe(0);
+      expect(new PenghitungProbe(status, 24).sisa()).toBe(24);
+      expect(catatan.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("pemantau kuota berjalan di timer SENDIRI ~60 dtk (terpisah dari interval siklus), berhenti saat server dihentikan", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    let dibaca = 0;
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        bacaKuota: () => {
+          dibaca++;
+          return {
+            utilisasi: 0.1,
+            resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+            status: null,
+            dibaca: Date.now(),
+          };
+        },
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      const henti = await (r.mulaiServer as () => Promise<() => Promise<void>>)();
+      expect(dibaca).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(dibaca).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(dibaca).toBe(2);
+      await henti();
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(dibaca).toBe(2); // timer dibersihkan
+    } finally {
+      vi.useRealTimers();
+      st.tutup();
     }
   });
 

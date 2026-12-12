@@ -12,6 +12,7 @@ import {
   persenKuota,
   SESI_PER_HARI_BAWAAN,
 } from "../src/index.js";
+import { muat } from "./deploy-helpers.js";
 import { dirSementara, pasangBersih } from "./penjadwal-bantu.js";
 
 pasangBersih();
@@ -19,10 +20,11 @@ pasangBersih();
 const UID = process.getuid?.() as number;
 const GID = process.getgid?.() as number;
 const T = 1_790_000_000_000;
+const RESETS = Math.floor((T - 5000) / 1000) + 3 * 86_400;
 const SAH = {
   versi: 1,
   utilisasi: 0.71,
-  resetsAt: 1_797_000_000,
+  resetsAt: RESETS,
   status: "allowed",
   dibaca: T - 5000,
 };
@@ -51,7 +53,7 @@ describe("pembaca bacaan kuota (berkas egress): penolakan", () => {
     const { p } = berkas();
     expect(baca(p)).toEqual({
       utilisasi: 0.71,
-      resetsAt: 1_797_000_000,
+      resetsAt: RESETS,
       status: "allowed",
       dibaca: T - 5000,
     });
@@ -99,7 +101,7 @@ describe("pembaca bacaan kuota (berkas egress): penolakan", () => {
       "42",
       JSON.stringify({ ...SAH, versi: 2 }),
       JSON.stringify({ ...SAH, tambahan: 1 }),
-      JSON.stringify({ versi: 1, utilisasi: 0.5, resetsAt: 1_797_000_000, dibaca: T }),
+      JSON.stringify({ versi: 1, utilisasi: 0.5, resetsAt: RESETS, dibaca: T }),
     ])
       expect(
         jenisGalat(() => baca(berkas(isi).p)),
@@ -114,8 +116,10 @@ describe("pembaca bacaan kuota (berkas egress): penolakan", () => {
       { utilisasi: null },
       { resetsAt: 1_500_000_000 },
       { resetsAt: 4_200_000_000 },
-      { resetsAt: 1_797_000_000.5 },
-      { resetsAt: "1797000000" },
+      { resetsAt: RESETS + 0.5 },
+      { resetsAt: String(RESETS) },
+      { resetsAt: Math.floor((T - 5000) / 1000) - 86_401 },
+      { resetsAt: Math.floor((T - 5000) / 1000) + 8 * 86_400 + 1 },
       { dibaca: 0 },
       { dibaca: -5 },
       { dibaca: 1.5 },
@@ -130,11 +134,43 @@ describe("pembaca bacaan kuota (berkas egress): penolakan", () => {
       ).toBe("bentuk");
   });
   it("dibaca lebih dari 60 dtk di masa depan → bentuk; tepat 60 dtk masih boleh (selisih jam)", () => {
-    expect(jenisGalat(() => baca(berkas({ ...SAH, dibaca: T + 60_001 }).p))).toBe("bentuk");
-    expect(baca(berkas({ ...SAH, dibaca: T + 60_000 }).p).dibaca).toBe(T + 60_000);
+    expect(
+      jenisGalat(() => baca(berkas({ ...SAH, dibaca: T + 60_001, resetsAt: RESETS + 61 }).p)),
+    ).toBe("bentuk");
+    expect(baca(berkas({ ...SAH, dibaca: T + 60_000, resetsAt: RESETS + 60 }).p).dibaca).toBe(
+      T + 60_000,
+    );
+  });
+  it("round-trip lintas sisi: tulis dengan egress `tulisBacaanKuota`, baca dengan daemon `bacaBerkasKuota`", async () => {
+    const E = await muat<{
+      tulisBacaanKuota(p: string, b: unknown): void;
+      bacaKuota7d(h: Record<string, string>, ms: number): unknown;
+    }>("egress.mjs");
+    const dibaca = T - 1234;
+    const hdr = {
+      "anthropic-ratelimit-unified-7d-utilization": "0.30000000000000004",
+      "anthropic-ratelimit-unified-7d-reset": String(Math.floor(dibaca / 1000) + 5 * 86_400),
+      "anthropic-ratelimit-unified-7d-status": "allowed_warning",
+    };
+    const b = E.bacaKuota7d(hdr, dibaca);
+    expect(b).not.toBeNull();
+    const d = dirSementara();
+    const p = join(d, "7d.json");
+    E.tulisBacaanKuota(p, b);
+    // pemilik/grup = proses ini; mode 0640 ditegakkan penulis (tanpa chmod manual di sini)
+    expect(baca(p)).toEqual({
+      utilisasi: 0.30000000000000004,
+      resetsAt: Math.floor(dibaca / 1000) + 5 * 86_400,
+      status: "allowed_warning",
+      dibaca,
+    });
+    // bacaan egress yang ditolak egress (reset di luar rentang) tak pernah sampai ke berkas
+    expect(
+      E.bacaKuota7d({ ...hdr, "anthropic-ratelimit-unified-7d-reset": "1600000000" }, dibaca),
+    ).toBeNull();
   });
   it("mtime berkas tak dipakai: hanya `dibaca` di dalam berkas yang dipercaya", () => {
-    const { p } = berkas({ ...SAH, dibaca: T - 400_000 });
+    const { p } = berkas({ ...SAH, dibaca: T - 400_000, resetsAt: RESETS });
     utimesSync(p, new Date(T), new Date(T));
     expect(baca(p).dibaca).toBe(T - 400_000);
   });

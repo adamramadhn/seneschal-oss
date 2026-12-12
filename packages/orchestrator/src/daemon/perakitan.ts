@@ -57,6 +57,9 @@ import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } fr
  * pekerja p1/p2 diterbitkan di peluncur. Server PWA + `henti_paksa` (PR-3) menyusul.
  */
 
+/** Interval pemantau kuota mandiri (sama dengan masa cache bacaan). */
+export const PANTAU_KUOTA_MS = 60_000;
+
 /** Direktori socket API PWA (A2, `tmpfiles.d/seneschal-pwa.conf`): `<dir>/pwa.sock`. */
 export const JALUR_PWA_BAWAAN = "/run/seneschal/pwa";
 
@@ -148,6 +151,8 @@ export interface KonfigPerakitan {
   ambangMaks: number;
   /** Anggaran probe kuota per hari (0..1000), terpisah dari `sesiPerHari`. */
   probePerHari: number;
+  /** Tafsiran: ambang dinaikkan di atas utilisasi segar melepas jeda ambang (bawaan false). */
+  lepasBilaAmbangDinaikkan: boolean;
 }
 
 /**
@@ -155,7 +160,8 @@ export interface KonfigPerakitan {
  * `SENESCHAL_CAIRN_MC2` (`0`/`1`, bawaan 0), `SENESCHAL_SESI_PER_HARI` (0–10000, bawaan 20),
  * `SENESCHAL_WORKFLOW_CI` (opsional), `SENESCHAL_PWA_USER` (bawaan `hermes-pwa`), `SENESCHAL_PWA_CGROUP`
  * (opsional), `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan, bulat 1..100, bawaan 80),
- * `SENESCHAL_PROBE_PER_HARI` (anggaran probe, bulat 0..1000, bawaan 24; tak bisa diatur dari UI).
+ * `SENESCHAL_PROBE_PER_HARI` (anggaran probe, bulat 0..1000, bawaan 24; tak bisa diatur dari UI),
+ * `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN` (`0`/`1`, bawaan 0).
  * Salah → `KONFIG_DAEMON_TIDAK_VALID`.
  */
 export function uraiKonfigPerakitan(
@@ -190,12 +196,15 @@ export function uraiKonfigPerakitan(
   const probePerHari = pp === undefined ? PROBE_PER_HARI_BAWAAN : Number(pp);
   if (pp !== undefined && !(/^(0|[1-9][0-9]{0,3})$/.test(pp) && probePerHari <= 1000))
     throw salah("SENESCHAL_PROBE_PER_HARI di luar 0..1000");
+  const lp = env.SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN ?? "0";
+  if (lp !== "0" && lp !== "1") throw salah("SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN hanya 0/1");
   return {
     akunGithub,
     cairnMc2: mc2 === "1",
     sesiPerHari,
     ambangMaks,
     probePerHari,
+    lepasBilaAmbangDinaikkan: lp === "1",
     ...(w && { workflowCI: w }),
     pwaUser,
     ...(cg !== undefined && { pwaCgroup: cg }),
@@ -489,10 +498,11 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           }));
       const peluncurProbe =
         o.peluncurProbe ?? buatPeluncurSystemd({ slot: "plan", spool, probe: true });
+      const unitGerbang = o.timpa?.unit ?? unit;
       const jumlahBerjalan = async () => {
         const id = new Set((siklus?.berjalan() ?? []).map((p) => p.sesi));
         try {
-          for (const n of await unit.daftarUnitAktif()) {
+          for (const n of await unitGerbang.daftarUnitAktif()) {
             const u = parseNamaUnit(n);
             if (u) id.add(u.id);
           }
@@ -503,14 +513,30 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       // ini lalu stop semua unit sesi (cgroup, P5). Penahan sesi baru = jeda ambang (`GerbangKuota`).
       const hentikanSemua = async () => {
         const dibatalkan = siklus?.batalkanSesi("semua") ?? 0;
-        const kena = (await unit.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
-        await Promise.allSettled(kena.map((u) => penghenti.hentikan(u.slot, u.id, true)));
-        return Math.max(dibatalkan, kena.length);
+        const kena = (await unitGerbang.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
+        const hasil = await Promise.allSettled(
+          kena.map((u) => penghenti.hentikan(u.slot, u.id, true)),
+        );
+        const gagal = hasil.filter((h) => h.status === "rejected").length;
+        return { dihentikan: Math.max(dibatalkan, kena.length - gagal), gagal };
+      };
+      // Slot `plan` bebas untuk probe: tak ada perencana berjalan (proses ini) dan tak ada unit di slot itu.
+      const slotProbeBebas = async () => {
+        if ((siklus?.berjalan() ?? []).some((p) => p.slot === "plan")) return false;
+        try {
+          return !(await unitGerbang.daftarUnitAktif()).some(
+            (n) => parseNamaUnit(n)?.slot === "plan",
+          );
+        } catch {
+          return false;
+        }
       };
       const gerbangKuota = new GerbangKuota({
         baca,
         jam: () => Date.now(),
         plafon: kp.ambangMaks,
+        lepasBilaAmbangDinaikkan: kp.lepasBilaAmbangDinaikkan,
+        slotProbeBebas,
         status,
         anggaran: new PenghitungProbe(k.statusDir, kp.probePerHari),
         probe: pelaksanaProbe({
@@ -602,7 +628,22 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
               await hentiJembatan();
               throw e;
             }
+          // Pemantau kuota SENDIRI (~60 dtk), terpisah dari interval siklus dan langkah lambat (Cairn/GitHub/probe):
+          // plafon tetap ditegakkan tepat waktu. Galat dicatat; tak pernah menjatuhkan daemon.
+          let pantauJalan = false;
+          const pemantau = setInterval(() => {
+            if (pantauJalan) return;
+            pantauJalan = true;
+            gerbangKuota
+              .pantau()
+              .catch(() => catat({ kejadian: "kuota_pantau_galat" }))
+              .finally(() => {
+                pantauJalan = false;
+              });
+          }, PANTAU_KUOTA_MS);
+          pemantau.unref();
           return async () => {
+            clearInterval(pemantau);
             await Promise.allSettled([pwa?.henti(), hentiJembatan()]);
           };
         },

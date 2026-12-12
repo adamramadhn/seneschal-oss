@@ -100,10 +100,17 @@ CREATE TABLE IF NOT EXISTS kuota_konfig (
   kunci TEXT PRIMARY KEY CHECK (kunci IN ('ambang')),
   nilai INTEGER NOT NULL CHECK (nilai BETWEEN 1 AND 100), diubah_ms INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS kuota_jeda (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  resets_at_s INTEGER NOT NULL CHECK (resets_at_s > 0),
+  ambang_masuk INTEGER NOT NULL CHECK (ambang_masuk BETWEEN 1 AND 100),
+  sejak_ms INTEGER NOT NULL CHECK (sejak_ms >= 0)
+) STRICT;
 CREATE TABLE IF NOT EXISTS audit_kuota (
   id INTEGER PRIMARY KEY AUTOINCREMENT, waktu_ms INTEGER NOT NULL CHECK (waktu_ms >= 0),
   kejadian TEXT NOT NULL CHECK (kejadian IN (${KEJADIAN_AUDIT_KUOTA.map((k) => `'${k}'`).join(", ")})),
   lama INTEGER, baru INTEGER, utilisasi REAL, jumlah INTEGER CHECK (jumlah IS NULL OR jumlah >= 0),
+  gagal INTEGER CHECK (gagal IS NULL OR gagal >= 0),
   peer_uid INTEGER CHECK (peer_uid IS NULL OR peer_uid >= 0),
   sebab TEXT CHECK (sebab IS NULL OR (length(sebab) BETWEEN 1 AND 64 AND sebab NOT GLOB '*[^A-Za-z0-9_.:-]*'))
 ) STRICT;
@@ -1174,6 +1181,8 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
     baru?: number;
     utilisasi?: number;
     jumlah?: number;
+    /** `henti_plafon`: unit yang GAGAL dihentikan (`jumlah` = yang berhasil). */
+    gagal?: number;
     sebab?: string;
     peerUid?: number;
   }): void {
@@ -1184,6 +1193,7 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
       !angka(x.baru) ||
       !angka(x.utilisasi) ||
       !(x.jumlah === undefined || bulat(x.jumlah)) ||
+      !(x.gagal === undefined || bulat(x.gagal)) ||
       !(x.peerUid === undefined || bulat(x.peerUid)) ||
       !(
         x.sebab === undefined ||
@@ -1193,7 +1203,7 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
       throw tidakValid();
     this.db
       .prepare(
-        "INSERT INTO audit_kuota (waktu_ms, kejadian, lama, baru, utilisasi, jumlah, peer_uid, sebab) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO audit_kuota (waktu_ms, kejadian, lama, baru, utilisasi, jumlah, gagal, peer_uid, sebab) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         this.jam(),
@@ -1202,9 +1212,80 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
         x.baru ?? null,
         x.utilisasi ?? null,
         x.jumlah ?? null,
+        x.gagal ?? null,
         x.peerUid ?? null,
         x.sebab ?? null,
       );
+  }
+
+  /** Jeda ambang yang tersimpan (bertahan lintas restart), atau `null`. Baris rusak → `STATUS_RUSAK`. */
+  jedaAmbangKuota(): { resetsAtS: number; ambangMasuk: number } | null {
+    const b = this.db
+      .prepare("SELECT resets_at_s, ambang_masuk FROM kuota_jeda WHERE id = 1")
+      .get() as Baris | undefined;
+    if (!b) return null;
+    return {
+      resetsAtS: kolom(b, "resets_at_s", nomorPositif),
+      ambangMasuk: kolom(
+        b,
+        "ambang_masuk",
+        (x): x is number => typeof x === "number" && bulat(x, 1) && x <= 100,
+      ),
+    };
+  }
+
+  /**
+   * Masuk jeda ambang: baris jeda + audit `masuk_ambang` dalam SATU transaksi (tak ada jeda tanpa audit, tak ada
+   * audit ganda sesudah restart karena keadaan dimuat dari sini).
+   */
+  masukJedaAmbangKuota(x: { resetsAtS: number; ambangMasuk: number; utilisasi: number }): void {
+    if (
+      !bulat(x?.resetsAtS, 1) ||
+      !bulat(x.ambangMasuk, 1) ||
+      x.ambangMasuk > 100 ||
+      !Number.isFinite(x.utilisasi)
+    )
+      throw tidakValid();
+    this.transaksi(() => {
+      const kini = this.jam();
+      this.db
+        .prepare(
+          "INSERT INTO kuota_jeda (id, resets_at_s, ambang_masuk, sejak_ms) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET resets_at_s = excluded.resets_at_s, ambang_masuk = excluded.ambang_masuk, sejak_ms = excluded.sejak_ms",
+        )
+        .run(x.resetsAtS, x.ambangMasuk, kini);
+      this.db
+        .prepare(
+          "INSERT INTO audit_kuota (waktu_ms, kejadian, baru, utilisasi) VALUES (?, 'masuk_ambang', ?, ?)",
+        )
+        .run(kini, x.ambangMasuk, x.utilisasi);
+    });
+  }
+
+  /** Jendela baru sesudah reset (bacaan masih ≥ ambang): perbarui `resetsAt`/`ambangMasuk`, tanpa audit. */
+  perbaruiJedaAmbangKuota(x: { resetsAtS: number; ambangMasuk: number }): void {
+    if (!bulat(x?.resetsAtS, 1) || !bulat(x.ambangMasuk, 1) || x.ambangMasuk > 100)
+      throw tidakValid();
+    this.db
+      .prepare("UPDATE kuota_jeda SET resets_at_s = ?, ambang_masuk = ? WHERE id = 1")
+      .run(x.resetsAtS, x.ambangMasuk);
+  }
+
+  /** Keluar jeda ambang: hapus baris + audit `keluar_ambang` dalam SATU transaksi. */
+  keluarJedaAmbangKuota(x: { utilisasi: number; ambang: number; sebab: string }): void {
+    if (
+      !Number.isFinite(x?.utilisasi) ||
+      !bulat(x.ambang, 1) ||
+      !/^[A-Za-z0-9_.:-]{1,64}$/.test(x.sebab)
+    )
+      throw tidakValid();
+    this.transaksi(() => {
+      this.db.prepare("DELETE FROM kuota_jeda WHERE id = 1").run();
+      this.db
+        .prepare(
+          "INSERT INTO audit_kuota (waktu_ms, kejadian, baru, utilisasi, sebab) VALUES (?, 'keluar_ambang', ?, ?, ?)",
+        )
+        .run(this.jam(), x.ambang, x.utilisasi, x.sebab);
+    });
   }
 
   /** Baris audit kuota TERBARU dulu (≤ `batas`, 1..1000). */
@@ -1216,6 +1297,7 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
     baru: number | null;
     utilisasi: number | null;
     jumlah: number | null;
+    gagal: number | null;
     peerUid: number | null;
     sebab: string | null;
   }[] {
@@ -1233,6 +1315,7 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
       baru: kolom(b, "baru", lebihNull),
       utilisasi: kolom(b, "utilisasi", lebihNull),
       jumlah: kolom(b, "jumlah", lebihNull),
+      gagal: kolom(b, "gagal", lebihNull),
       peerUid: kolom(b, "peer_uid", lebihNull),
       sebab: kolom(b, "sebab", (x): x is string | null => x === null || typeof x === "string"),
     }));

@@ -2,11 +2,13 @@ import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   mkdirSync,
   openSync,
   readSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -317,6 +319,26 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
     } catch {}
   };
 
+  /**
+   * Bersihkan sisa probe di jalur mana pun: sebelum pra mengunci pohon, daemon masih bisa menghapus `sesi/<id>`
+   * miliknya sendiri; sesudahnya (milik root) lewat `masuk/akhir` + start (`akhiriPohon`). Best effort.
+   */
+  const bersihkanProbe = async (
+    unit: string,
+    sesi: string,
+    tenggangMs: number,
+    sudahJalan = false,
+  ) => {
+    const dir = join(spool, "sesi", sesi);
+    if (!sudahJalan) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+      if (!existsSync(dir)) return;
+    }
+    await akhiriPohon(unit, join(dir, "masuk"), tenggangMs);
+  };
+
   async function jalankan(s: SpesifikasiProses): Promise<HasilProses> {
     let p: ParameterGiliran;
     let unit: string;
@@ -379,16 +401,23 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
     s.sinyalPaksa?.addEventListener("abort", batal, { once: true });
     if (s.sinyal?.aborted || s.sinyalPaksa?.aborted) batal();
     try {
-      if (sebab) return { jenis: "dibatalkan" };
+      if (sebab) {
+        if (probe) await bersihkanProbe(unit, p.sesi, s.tenggangMs);
+        return { jenis: "dibatalkan" };
+      }
       const offStream = ukuran(stream);
       const offStatus = ukuran(statusPath);
       const r = await job(["--no-ask-password", "start", "--", unit]);
       if (r.kode === null) {
         // Klien dibunuh/timeout: job start mungkin tetap jalan → unit hidup tanpa pengawas. Stop dulu.
         await hentiDanTunggu(unit, s.tenggangMs);
+        if (probe) await bersihkanProbe(unit, p.sesi, s.tenggangMs);
         return { jenis: "spawn_gagal", alasan: "SYSTEMCTL_GAGAL" };
       }
-      if (r.kode !== 0) return { jenis: "spawn_gagal", alasan: "SYSTEMCTL_GAGAL" };
+      if (r.kode !== 0) {
+        if (probe) await bersihkanProbe(unit, p.sesi, s.tenggangMs);
+        return { jenis: "spawn_gagal", alasan: "SYSTEMCTL_GAGAL" };
+      }
       catatGiliran(p.sesi, n);
       const batas = jam() + s.batasWaktuMs;
       while (await aktif(unit)) {
@@ -402,12 +431,17 @@ export function buatPeluncurSystemd(k: KonfigPeluncurSystemd): Peluncur {
       const salin = isi.subarray(0, MAKS_STREAM_GILIRAN);
       for (let o = 0; o < salin.length; ) o += writeSync(s.stdout.fd, salin, o);
       const ukuranStreamSaatKeluar = fstatSync(s.stdout.fd).size;
-      if (sebab) return { jenis: sebab, ukuranStreamSaatKeluar, penulisTersisa: tersisa };
+      // Probe: pohon diakhiri di SEMUA jalur (timeout/batal juga), bukan hanya sukses. Untuk sukses, baris status
+      // giliran dibaca LEBIH DULU (start akhir menambah baris status lain).
+      if (sebab) {
+        if (probe && !tersisa) await bersihkanProbe(unit, p.sesi, s.tenggangMs, true);
+        return { jenis: sebab, ukuranStreamSaatKeluar, penulisTersisa: tersisa };
+      }
       const st = bacaRentang(statusPath, offStatus, MAKS_STATUS)?.toString("utf8") ?? "";
       const baris = st.split("\n").filter((l) => l.trim() !== "");
       // Tepat satu baris status baru per giliran; tak ada/lebih = gagal-tertutup.
       const h = baris.length === 1 ? hasilDariStatus(baris[0] as string) : hasilDariStatus("");
-      if (probe) await akhiriPohon(unit, join(spool, "sesi", p.sesi, "masuk"), s.tenggangMs);
+      if (probe && !tersisa) await bersihkanProbe(unit, p.sesi, s.tenggangMs, true);
       return isi.length > MAKS_STREAM_GILIRAN
         ? {
             jenis: "keluar",

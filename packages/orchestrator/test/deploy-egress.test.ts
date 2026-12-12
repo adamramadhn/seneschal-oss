@@ -1286,8 +1286,8 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
   const U = "anthropic-ratelimit-unified-7d-utilization";
   const R = "anthropic-ratelimit-unified-7d-reset";
   const S = "anthropic-ratelimit-unified-7d-status";
-  const RESET = 1_797_000_000;
-  const T = 1_790_000_000_000;
+  const T = 1_796_740_800_000;
+  const RESET = T / 1000 + 3 * 86_400;
   const sah = { [U]: "0.71", [R]: String(RESET), [S]: "allowed" };
 
   describe("bacaKuota7d: parsing header", () => {
@@ -1303,6 +1303,40 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
         expect(E.bacaKuota7d({ ...sah, [U]: u }, T)?.utilisasi, u).toBe(Number(u));
       expect(E.bacaKuota7d({ ...sah, [S]: "allowed_warning" }, T)?.status).toBe("allowed_warning");
     });
+    it("format nyata: eksponen (1e-05), presisi ganda (0.30000000000000004), 1.0, 1.5; Number() terbatas", () => {
+      for (const [u, v] of [
+        ["1e-05", 1e-5],
+        ["1E-5", 1e-5],
+        ["0.30000000000000004", 0.30000000000000004],
+        ["7.1e-1", 0.71],
+        ["0.5e0", 0.5],
+        ["1.5", 1.5],
+        ["15e-1", 1.5],
+        ["0", 0],
+      ] as const)
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T)?.utilisasi, u).toBe(v);
+      for (const u of [
+        "1e1",
+        "16e-1",
+        "1e400",
+        "1e-",
+        "e5",
+        "1.e5",
+        "+1e-5",
+        "-1e-5",
+        "0x1p-1",
+        "1".repeat(33),
+        "0.".padEnd(40, "1"),
+      ])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T), u).toBeNull();
+    });
+    it("resetsAt wajib dalam [dibaca − 1 hari, dibaca + 8 hari]; di luar itu bacaan tak sah", () => {
+      const d = T / 1000;
+      for (const r of [d - 86_400, d, d + 8 * 86_400])
+        expect(E.bacaKuota7d({ ...sah, [R]: String(r) }, T)?.resetsAt, String(r)).toBe(r);
+      for (const r of [d - 86_401, d + 8 * 86_400 + 1, 4_000_000_000, 1_600_000_000])
+        expect(E.bacaKuota7d({ ...sah, [R]: String(r) }, T), String(r)).toBeNull();
+    });
     it("header hilang (salah satu dari utilisasi/reset) → null; status hilang saja → tetap sah dengan status null", () => {
       expect(E.bacaKuota7d({}, T)).toBeNull();
       expect(E.bacaKuota7d({ [U]: "0.5" }, T)).toBeNull();
@@ -1312,7 +1346,6 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
     it("cacat → null: persen, eksponen, tanda, spasi, daftar, di luar 0..1.5, reset non-bulat/tak waras", () => {
       for (const u of [
         "71%",
-        "0.7e1",
         "-0.1",
         "1.6",
         "2",
@@ -1326,12 +1359,11 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
         "Infinity",
         "",
         "0x1",
-        "0.1234567891",
       ])
         expect(E.bacaKuota7d({ ...sah, [U]: u }, T), `utilisasi ${JSON.stringify(u)}`).toBeNull();
       for (const r of [
         "abc",
-        "1e9",
+        "1e9x",
         "1797000000.5",
         "123",
         "-1797000000",
@@ -1436,8 +1468,9 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
       const log: unknown[] = [];
       const w = new E.PenulisKuota({ path, jedaMs: 0, catat: (x) => log.push(x) });
       let ke = 0;
+      const sahKini = { ...sah, [R]: String(Math.floor(Date.now() / 1000) + 3 * 86_400) };
       const h = await hulu((_req, res) => {
-        res.writeHead(200, ke++ === 0 ? { "content-type": "text/event-stream", ...sah } : {});
+        res.writeHead(200, ke++ === 0 ? { "content-type": "text/event-stream", ...sahKini } : {});
         res.end("x");
       });
       const p = await proxy({ hulu: { socketPath: h.path, ca: CA }, kuota: w });
@@ -1446,7 +1479,7 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
       const sesudah = Date.now();
       expect(r1.headers[U]).toBe("0.71");
       const b = JSON.parse(readFileSync(path, "utf8"));
-      expect(b).toMatchObject({ versi: 1, utilisasi: 0.71, resetsAt: RESET, status: "allowed" });
+      expect(b).toMatchObject({ versi: 1, utilisasi: 0.71, status: "allowed" });
       expect(b.dibaca).toBeGreaterThanOrEqual(sebelum);
       expect(b.dibaca).toBeLessThanOrEqual(sesudah);
       const awal = readFileSync(path, "utf8");
@@ -1457,7 +1490,7 @@ describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daem
     });
     it("penulis yang melempar tak memutus proxy: jawaban tetap 200", async () => {
       const h = await hulu((_req, res) => {
-        res.writeHead(200, sah);
+        res.writeHead(200, { ...sah, [R]: String(Math.floor(Date.now() / 1000) + 86_400) });
         res.end("ok");
       });
       const p = await proxy({

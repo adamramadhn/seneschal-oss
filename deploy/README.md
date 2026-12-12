@@ -736,7 +736,7 @@ Daemon berjalan sebagai user `seneschal` (bukan root) dengan hardening penuh; sk
   (lapis kedua `UnsetEnvironment=`). Perakitan produksi (M5b-5) menambah: `SENESCHAL_AKUN_GITHUB` (login GitHub
   token daemon, wajib), `SENESCHAL_CAIRN_MC2` (`0`/`1`, bawaan 0), `SENESCHAL_SESI_PER_HARI` (0–10000, bawaan 20),
   `SENESCHAL_WORKFLOW_CI` (opsional), `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan, bulat 1–100, bawaan 80),
-  `SENESCHAL_PROBE_PER_HARI` (anggaran probe kuota per hari, bulat 0–1000, bawaan 24; lihat "Ambang kuota mingguan runtime"). Spool/unit sesi+kotak per slot, direktori `/run/seneschal/jembatan/<slot>`,
+  `SENESCHAL_PROBE_PER_HARI` (anggaran probe kuota per hari, bulat 0–1000, bawaan 24), `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN` (`0`/`1`, bawaan 0; lihat "Ambang kuota mingguan runtime"). Spool/unit sesi+kotak per slot, direktori `/run/seneschal/jembatan/<slot>`,
   atau user `seneschal-agent-<slot>` (uid unik, dari `/etc/passwd`) belum ada → keluar 1
   `PERAKITAN_TIDAK_LENGKAP` sebelum `daemon.lock` diambil. Server PWA (PR-3) hanya dipasang bila `/run/seneschal/pwa`
   ada; bila ada, user `SENESCHAL_PWA_USER` (bawaan `hermes-pwa`) wajib ada di `/etc/passwd`, dan
@@ -874,8 +874,7 @@ Keputusan pemilik (final): sumber data **hanya** header jawaban hulu yang dicata
 
 **1. Egress mencatat bacaan (sumber tepercaya).** Jawaban `POST /v1/messages` membawa
 `anthropic-ratelimit-unified-7d-utilization` (PECAHAN 0..1, mis. `0.71`), `…-7d-reset` (epoch detik) dan `…-7d-status`
-(`GET /api/claude_code/policy_limits` tidak membawanya). Bila KEDUANYA sah (utilisasi desimal ketat 0..1.5, reset bulat
-epoch waras), `egress.mjs` (`bacaKuota7d`, `PenulisKuota`) menulis atomik (sementara di direktori yang sama → fsync →
+(`GET /api/claude_code/policy_limits` tidak membawanya). Bila KEDUANYA sah (utilisasi: string numerik ≤ 32 karakter dengan eksponen boleh, mis. `1e-05` atau `0.30000000000000004`, di-parse `Number()`, terhingga, 0..1.5; reset: epoch detik bulat dalam [`dibaca` − 1 hari, `dibaca` + 8 hari]), `egress.mjs` (`bacaKuota7d`, `PenulisKuota`) menulis atomik (sementara di direktori yang sama → fsync →
 rename) ke `/run/seneschal/kuota/7d.json`, mode 0640:
 `{"versi":1,"utilisasi":0.71,"resetsAt":1797000000,"status":"allowed"|null,"dibaca":<ms epoch jam EGRESS saat header tiba>}`.
 Direktori dibuat tmpfiles (`d /run/seneschal/kuota 2750 seneschal-egress seneschal -`, setgid: berkas bergrup `seneschal`
@@ -885,15 +884,16 @@ terakhir (hanya menua). Tulis ≤ 1/dtk, yang TERBARU menang. Gagal tulis tak pe
 
 **2. Daemon membaca dan menegakkan (gagal-tertutup).** `bacaBerkasKuota` (`penjadwal/kuota.ts`): `O_NOFOLLOW`, `fstat` pada
 fd yang sama, wajib berkas biasa milik uid `seneschal-egress` (dari `/etc/passwd`), bergrup grup daemon, mode persis 0640,
-≤ 4 KiB, JSON/bentuk/versi/rentang sah, `dibaca` ≤ 60 dtk di masa depan; penolakan apa pun = bacaan gagal. Cache 60 dtk.
+≤ 4 KiB, JSON/bentuk/versi/rentang sah, `dibaca` ≤ 60 dtk di masa depan, `resetsAt` dalam [`dibaca` − 1 hari, `dibaca` + 8 hari] (aturan yang sama di sisi egress dan daemon); penolakan apa pun = bacaan gagal. Cache 60 dtk.
 
 | Keadaan | Aturan |
 |---|---|
 | `tak_terbaca` | 3 percobaan beruntun gagal memperoleh bacaan segar, ATAU bacaan baik terakhir > 5 menit, ATAU isi berkas tak sah (segera), ATAU belum pernah ada bacaan. Sesi baru ditahan (`KUOTA_TAK_TERBACA`) **tanpa kunci manual**: `lanjut` pemilik hanya menghapus jeda manual dan tak melewati gerbang kuota |
 | gerbang sebelum sesi baru | bacaan ≤ 60 dtk wajib; tak segar → baca ulang berkas → SATU probe → baca ulang; probe tanpa bacaan lebih baru = percobaan gagal |
 | `ambang` | utilisasi ≥ ambang efektif = min(ambang tersimpan, plafon): sesi baru ditahan (`KUOTA_AMBANG`), sesi berjalan boleh selesai. Dilepas hanya oleh bacaan yang `dibaca`-nya SESUDAH `resetsAt` yang dicatat saat masuk dan < ambang. Selama ditahan dan sebelum `resetsAt` TIDAK ada probe (hemat kuota); sesudahnya probe berjalan lagi dengan aturan biasa. Sesudah reset bacaan masih ≥ ambang → tetap ditahan, `resetsAt` jendela baru dicatat |
-| plafon | utilisasi ≥ plafon (`SENESCHAL_AMBANG_MINGGUAN_MAKS`) → semua sesi berjalan dihentikan paksa (batalkan sesi proses daemon + stop unit, jalur `henti_paksa`; TANPA menyentuh jeda manual) + audit; sesi baru tetap ditahan (`ambang`) |
-| sesi berjalan | tiap langkah siklus membaca ulang berkas (cache 60 dtk, tanpa probe) untuk menegakkan plafon dan memperbarui status |
+| plafon | utilisasi ≥ plafon (`SENESCHAL_AMBANG_MINGGUAN_MAKS`) → semua sesi berjalan dihentikan paksa (batalkan sesi proses daemon + stop unit, jalur `henti_paksa`; TANPA menyentuh jeda manual) + audit `henti_plafon` yang melaporkan unit BERHASIL dihentikan (`jumlah`) vs GAGAL (`gagal`); sesi baru tetap ditahan (`ambang`). Plafon dievaluasi SEBELUM ambang dibaca dari DB (galat DB tak melewatkan henti paksa). **Henti paksa TIDAK terpicu selagi bacaan `tak_terbaca`** (tak ada data tepercaya; sesi berjalan dibiarkan selesai, sesi baru ditahan) |
+| sesi berjalan | pemantau kuota punya timer SENDIRI ~60 dtk (`PANTAU_KUOTA_MS`, terpisah dari `SENESCHAL_INTERVAL_DETIK` dan dari langkah lambat Cairn/GitHub/probe) yang membaca ulang berkas (cache 60 dtk, tanpa probe) untuk menegakkan plafon dan memperbarui status; siklus juga memanggilnya tiap langkah |
+| restart | jeda ambang (`resetsAt`, ambang saat masuk) disimpan di DB daemon, dalam transaksi yang sama dengan audit `masuk_ambang`/`keluar_ambang`, dan dimuat saat start: sesudah deploy/crash/OOM/reboot daemon tetap menahan sesi, tidak memprobe sebelum `resetsAt`, dan tidak menulis audit masuk ganda. Gagal menyimpan = jeda tetap berlaku di memori (gagal-tertutup) dan pelepasan ditunda |
 
 Jeda manual (`jeda.json`) independen: modul kuota tidak pernah menyetel/menghapusnya. Gerbang kuota diperiksa SEBELUM
 `harian.catatMulai()`: sesi yang ditahan kuota tidak memakai `SESI_PER_HARI`. Ambang tersimpan di DB daemon (awal 60,
@@ -915,7 +915,7 @@ kosong menurut systemd): slot `plan` terisi (perencana jalan) → `SLOT_AKTIF`, 
 slot/unit khusus (menambah user, socket egress, polkit, kuota: permukaan root baru) dan memakai slot `rev`
 (bersaing dengan reviewer, yang lebih sering jalan daripada perencana). Sesudah giliran, daemon mengakhiri pohon sesi
 (`masuk/akhir` + `start` sekali lagi: wrapper keluar 0, pasca menghapus pohon); gagal = sisa disapu rekonsiliasi M5a3.
-Anggaran: `SENESCHAL_PROBE_PER_HARI` (0..1000, bawaan 24; root, tak bisa diubah dari UI), penghitung terpisah
+Probe gagal (galat, atau tanpa bacaan lebih baru) → backoff eksponensial 1, 2, 4, 8 … menit (plafon 60 menit; di memori, direset probe berhasil) agar 24 probe tidak habis dalam menit saat gangguan; selama backoff tanpa anggaran dan tanpa hitungan gagal. Slot `plan` dipegang perencana (proses ini atau unit aktif) → probe DITUNDA tanpa memakai anggaran dan tanpa dihitung gagal; probe tak pernah merebut slot dari perencana (bila keduanya menunggu, probe adalah prasyarat gerbang dan selesai penuh dulu dalam siklus yang sama sebelum perencana dimulai). Pohon sesi probe diakhiri di SEMUA jalur (sukses, timeout/batal lewat `masuk/akhir` + start; start gagal dengan menghapus sisa milik daemon, atau `akhir` bila pra sempat mengunci). Anggaran: `SENESCHAL_PROBE_PER_HARI` (0..1000, bawaan 24; root, tak bisa diubah dari UI), penghitung terpisah
 `probe-harian.json` di direktori status (batas hari WIB, tulis atomik + kunci, pola `harian.json`; rusak = habis hari
 itu). Habis → tak ada probe → bacaan menua → `tak_terbaca` sesudah 5 menit → sesi baru ditahan (gagal-tertutup).
 
@@ -924,16 +924,15 @@ baris journal `catat({kejadian: "kuota_…"})` untuk: `ambang_diubah` (lama, bar
 `keluar_ambang` (sebab `reset` | `ambang_diubah`), `henti_plafon` (jumlah sesi), `tak_terbaca_masuk`/`tak_terbaca_keluar`.
 Tanpa rahasia (angka, kode tetap, uid).
 
-**5. Tafsiran yang perlu dikonfirmasi pemilik.** Ambang DINAIKKAN di atas utilisasi segar saat jeda ambang → langsung lepas
+**5. Tafsiran yang perlu dikonfirmasi pemilik (root `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN`, `0`/`1`, BAWAAN 0 = mati).** Bila `1`: ambang DINAIKKAN di atas utilisasi segar saat jeda ambang → langsung lepas
 (audit `keluar_ambang` sebab `ambang_diubah`), dan probe boleh sebelum `resetsAt` bila bacaan terakhir sudah di bawah ambang baru.
-Seluruhnya ada di satu saklar `LEPAS_BILA_AMBANG_DINAIKKAN` (`daemon/gerbang-kuota.ts`); `false` = jeda ambang hanya lepas
-lewat reset jendela.
+Seluruhnya di satu opsi (`lepasBilaAmbangDinaikkan`, `daemon/gerbang-kuota.ts`). Bila `0` (bawaan): menaikkan ambang tak pernah melepas jeda dan tak pernah mengizinkan probe sebelum `resetsAt`; jeda hanya lepas lewat reset jendela. Bentuk jawaban PWA v4 tak berubah.
 
 **6. PWA v4** (`docs/api-pwa.md` §Kuota mingguan): op `kuota` (baca) dan `atur_ambang` (tulis, `{ambang: 1..plafon}`, laju
 kendali, audit dengan uid peer). Bentuk jawaban v1–v3 tak berubah.
 
-**Konfigurasi root** (drop-in `20-konfig.conf`, argumen m5 `AMBANG_MINGGUAN_MAKS=<1..100>` dan `PROBE_PER_HARI=<0..1000>`;
-tanpa argumen = kunci tak ditulis, bawaan daemon 80 dan 24 berlaku, jadi instalasi yang ada tetap jalan). Tahap m6 TIDAK
+**Konfigurasi root** (drop-in `20-konfig.conf`, argumen m5 `AMBANG_MINGGUAN_MAKS=<1..100>`, `PROBE_PER_HARI=<0..1000>`, dan `LEPAS_BILA_AMBANG_DINAIKKAN=<0|1>`;
+tanpa argumen = kunci tak ditulis, bawaan daemon 80, 24, dan 0 berlaku, jadi instalasi yang ada tetap jalan). Tahap m6 TIDAK
 membaca kunci ini: ambang 40% m6 tetap cadangan SEKALI untuk pemilik (argumen ke-4), bukan ambang runtime daemon.
 
 **Rencana deploy (host yang sudah terpasang).** Tidak ada user, grup, atau paket baru. Yang berubah:
@@ -945,6 +944,8 @@ membaca kunci ini: ambang 40% m6 tetap cadangan SEKALI untuk pemilik (argumen ke
 | `tmpfiles.d/seneschal.conf` (`/run/seneschal/kuota` 2750 `seneschal-egress:seneschal`) | tahap 6 (`systemd-tmpfiles --create`), juga m3 | direktori WAJIB ada sebelum egress di-restart |
 | `lib/sesi-lib.mjs`, `lib/sesi-wrapper.mjs` (jenis `probe`) | tahap 3 | berlaku di giliran sesi berikutnya (tanpa restart) |
 | kode orkestrator (`dist/`) + drop-in `20-konfig.conf` | m5 (tahap m4 lebih dulu bila perlu) | daemon baru; start terjeda |
+
+**Verifikasi probe di host (tahap 11, `API_NYATA=1`).** `lib/sesi-lib.mjs` `ARGV_PROBE` belum direkam ulang di `matriks/uji-claude-tiruan.mjs` (alat itu butuh biner claude ter-pin dan tak bisa dijalankan offline/di PR ini); allowlist egress (`JALUR_IZIN`, `BETA_IZIN`, `KUNCI_BODY_IZIN`) direkam dari argv `bangunArgv` ketiga jenis sesi, dan flag probe (`--tools ""`, `--max-turns 1`, `--no-session-persistence`) bisa mengubah body/beta. Karena itu setelah deploy WAJIB satu probe nyata dicek: sesudah tahap 11 (`API_NYATA=1`), jalankan satu probe lewat daemon (atau `matriks-sesi.sh` dengan jenis `probe` di slot `plan`) dan pastikan (a) egress tak menjawab 403/413 (`journalctl -u seneschal-egress`: status 200 untuk `POST /v1/messages`), (b) `/run/seneschal/kuota/7d.json` ada dengan `seneschal-egress:seneschal` mode 0640, JSON `{versi,utilisasi,resetsAt,status,dibaca}`, `resetsAt` dalam [dibaca − 1 hari, dibaca + 8 hari]. Bila 403: tinjau allowlist (PR K6) sebelum `lanjut`; daemon tetap gagal-tertutup.
 
 Urutan: tahap 0 → blok pra-pembaruan → **3 → 6 → 7** → 9 → 10 → 11 → (daemon di-stop selama pembaruan) m4 → **m5** → 12.
 Tahap 7 wajib (restart egress), dengan direktori kuota sudah ada dari tahap 6; unit egress tanpa direktori itu GAGAL start
@@ -1726,7 +1727,7 @@ echo "TAHAP m4 OK" | tee -a "/root/seneschal-ms2-$TS.tahap"
   `20` (0–10000), `PWA_USER` `hermes-pwa`, `PWA_CGROUP` cgroup persis unit PWA (A3); `WORKFLOW_CI` (nama berkas
   workflow) boleh ditambahkan pemilik sebagai argumen `WORKFLOW_CI=<nama>`.
   `AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan runtime, 1–100, bawaan daemon 80) dan `PROBE_PER_HARI` (anggaran probe, 0–1000,
-  bawaan daemon 24) juga opsional: tanpa argumen kuncinya tak ditulis (lihat "Ambang kuota mingguan runtime").
+  bawaan daemon 24) dan `LEPAS_BILA_AMBANG_DINAIKKAN` (`0`/`1`, bawaan 0) juga opsional: tanpa argumen kuncinya tak ditulis (lihat "Ambang kuota mingguan runtime").
 
 Validasi dua lapis: pola di `deploy/m5b/fungsi.sh` (sama dengan titik masuk, dan menjaga isi drop-in) lalu
 fungsi `uraiKonfigDaemon` + `uraiKonfigPerakitan` dari `dist/` yang akan dipasang (definitif, termasuk repo
