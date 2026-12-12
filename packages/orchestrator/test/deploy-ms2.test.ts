@@ -53,6 +53,10 @@ describe("ms2: sintaks", () => {
   it.each(["ms2/pasang.sh", "ms2/fungsi.sh", "spool/siapkan-spool.sh"])("%s: sh -n", (s) => {
     execFileSync("sh", ["-n", join(DEPLOY, s)]);
   });
+  it("KP-14: fungsi.sh (validator cek_repo_lain) tetap sh POSIX tanpa bashisme", () => {
+    execFileSync("sh", ["-n", join(DEPLOY, "ms2/fungsi.sh")]);
+    expect(readFileSync(join(DEPLOY, "ms2/fungsi.sh"), "utf8")).not.toMatch(/\[\[|\$\{[a-z_]+\/\//);
+  });
 });
 
 describe("ms2: token (W1, isi tak pernah dicetak)", () => {
@@ -149,13 +153,28 @@ describe("ms2: repo privat lain lewat env SENESCHAL_CEK_REPO_LAIN (cek 404 token
     "pemilik/repo;ls",
     "pemilik/$(id)",
     "pemilik/repo\nlain/baris",
-  ])("format tidak valid %j → GAGAL tanpa mencetak nilainya", (v) => {
+    `${"a".repeat(40)}/repo`, // KP-1: owner 40 karakter
+    "-pemilik/repo", // KP-3: owner berawalan -
+    "pemilik-/repo", // KP-4: owner berakhiran -
+    "pem--ilik/repo", // KP-5: owner memuat --
+    `a/${"r".repeat(101)}`, // KP-7: nama repo 101 karakter
+    "pemilik/.", // KP-9: nama repo .
+    "pemilik/..", // KP-10: nama repo ..
+  ])("format tidak valid %j → GAGAL tanpa mencetak nilainya (KP-12, KP-13, KP-15)", (v) => {
     const r = fn("cek_repo_lain", { SENESCHAL_CEK_REPO_LAIN: v });
     expect(r.status).toBe(99);
     expect(r.out).toMatch(/^GAGAL: SENESCHAL_CEK_REPO_LAIN bukan format owner\/nama/);
     expect(r.out).not.toContain(v);
   });
-  it.each([LAIN, "A-1/x.y_z-9", "a/.hidden"])("format valid %s lolos", (v) => {
+  it.each([
+    LAIN,
+    "A-1/x.y_z-9",
+    "a/.hidden",
+    "a/...", // KP-11: diawali titik tetapi bukan . atau ..
+    "a/repo", // KP-6: owner satu karakter
+    `${"a".repeat(39)}/repo`, // KP-2: owner tepat 39 karakter
+    `a/${"r".repeat(100)}`, // KP-8: nama repo tepat 100 karakter
+  ])("format valid %s lolos (KP-13, KP-15)", (v) => {
     const r = fn("cek_repo_lain", { SENESCHAL_CEK_REPO_LAIN: v });
     expect(r.status).toBe(0);
     expect(r.out).toBe("");

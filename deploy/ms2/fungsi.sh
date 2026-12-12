@@ -150,6 +150,10 @@ cek_repo_lain() {
   m=${v#*/}
   case $o in '' | *[!A-Za-z0-9-]*) gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (owner: huruf, angka, -)" ;; esac
   case $m in '' | *[!A-Za-z0-9._-]*) gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (nama: huruf, angka, ., _, -)" ;; esac
+  case $o in -* | *- | *--*) gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (owner: tanpa - di awal/akhir atau --)" ;; esac
+  [ "${#o}" -le 39 ] || gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (owner: maks 39 karakter)"
+  [ "${#m}" -le 100 ] || gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (nama: maks 100 karakter)"
+  case $m in . | ..) gagal "SENESCHAL_CEK_REPO_LAIN bukan format owner/nama (nama: bukan . atau ..)" ;; esac
 }
 
 # Akses GitHub dengan token berkas $1 (env sementara, config gh sementara); keluaran: kode HTTP atau "galat".
