@@ -12,8 +12,10 @@ export const AMBANG_KUOTA_AWAL = 60;
 /** Plafon bawaan (persen) bila `SENESCHAL_AMBANG_MINGGUAN_MAKS` tak diset. */
 export const PLAFON_KUOTA_BAWAAN = 80;
 export const MAKS_BYTE_KUOTA = 4096;
-/** Bacaan ≤ ini = segar (syarat memulai sesi baru) dan juga masa cache pembacaan berkas. */
+/** Masa cache/selang baca ulang berkas bacaan (pemantau plafon membaca ≈ tiap ini); BUKAN syarat memulai sesi. */
 export const UMUR_SEGAR_MS = 60_000;
+/** Bacaan ≤ ini = segar untuk MEMULAI sesi baru (dan melepas jeda lewat saklar); sama dengan `UMUR_MAKS_MS`. */
+export const UMUR_MULAI_MS = 5 * 60_000;
 /** Bacaan terakhir yang baik lebih tua dari ini = tak terbaca. */
 export const UMUR_MAKS_MS = 5 * 60_000;
 /** Percobaan beruntun yang gagal memperoleh bacaan segar sebelum dianggap tak terbaca. */

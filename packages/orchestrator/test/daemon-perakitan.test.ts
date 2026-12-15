@@ -519,7 +519,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         );
         chmodSync(berkas, 0o640);
       };
-      tulisBacaan(180_000); // basi: wajib probe
+      tulisBacaan(360_000); // basi (> 5 menit): wajib probe
       const k = uraiKonfigDaemon(["--status-dir", status], ENV);
       const kred = {
         github: "RAHASIA-gh-0123456789",
@@ -604,7 +604,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
           utilisasi: 0.1,
           resetsAt: Math.floor(Date.now() / 1000) + 86_400,
           status: null,
-          dibaca: Date.now() - 180_000,
+          dibaca: Date.now() - 360_000,
         }),
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
         peluncurProbe: {
@@ -623,6 +623,120 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       expect(probe).toBe(0);
       expect(new PenghitungProbe(status, 24).sisa()).toBe(24);
       expect(catatan.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it.each([
+    ["R4: perencana proses ini berjalan", "perencana"],
+    ["R5: daftar unit gagal dibaca", "daftar_gagal"],
+  ] as const)(
+    "slotProbeBebas salah (%s): probe tak diluncurkan dan anggaran tak terpakai; sesi baru ditahan",
+    async (_nama, kasus) => {
+      const l = lingkungan(["pwa"]);
+      const status = dirSementara();
+      const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+      const kred = {
+        github: "RAHASIA-gh-0123456789",
+        cairnAgent: "RAHASIA-ag-0123456789",
+        cairnSystem: "RAHASIA-sy-0123456789",
+      };
+      const st = await bukaStatusDaemon({ dir: status });
+      let probe = 0;
+      const catatan: Apa[] = [];
+      try {
+        st.mulaiAlur("T-5", "adamramadhn/seneschal");
+        new PenghitungHarian(status, 7).reset();
+        new KendaliJeda(status).lanjut();
+        const r = await perakitanProduksi({
+          ...l,
+          bacaKuota: () => ({
+            utilisasi: 0.1,
+            resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+            status: null,
+            dibaca: Date.now() - 360_000,
+          }),
+          peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+          peluncurProbe: {
+            jalankan: async () => {
+              probe++;
+              return { jenis: "keluar", kode: 0, sinyal: null };
+            },
+          },
+          timpa: {
+            unit: {
+              daftarUnitAktif: async () => {
+                // Hanya panggilan gerbang probe yang gagal (rekonstruksi slot siklus tetap membaca daftar).
+                if (kasus === "daftar_gagal" && new Error().stack?.includes("slotProbeBebas"))
+                  throw new Error("systemctl tak tersedia");
+                return [];
+              },
+            },
+            kirimCairn: (async () => []) as Apa,
+            catat: (x) => void catatan.push(x),
+          },
+        })(k, kred, { env: ENV, catat: () => {} })(st);
+        if (kasus === "perencana")
+          (r.siklus as Apa).berjalan = () => [
+            { kunci: "T-5", slot: "plan", jenis: "perencana", sesi: UUID_A },
+          ];
+        await r.siklus.langkah();
+        expect(probe).toBe(0);
+        expect(new PenghitungProbe(status, 24).sisa()).toBe(24);
+        expect(catatan.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
+      } finally {
+        st.tutup();
+      }
+    },
+  );
+
+  it("probe saja berjalan pada utilisasi ≥ plafon: tak dihitung sebagai sesi, tak ada henti_plafon (jumlah 0) dan tak ada henti paksa", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    let units: string[] = [];
+    let utilisasi = 0.1;
+    let dibaca = Date.now() - 360_000;
+    const dihentikan: string[] = [];
+    try {
+      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      new PenghitungHarian(status, 7).reset();
+      new KendaliJeda(status).lanjut();
+      const r = await perakitanProduksi({
+        ...l,
+        bacaKuota: () => ({
+          utilisasi,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca,
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        peluncurProbe: {
+          jalankan: async (s) => {
+            // Probe menghasilkan bacaan segar di atas plafon; hanya unit probe yang masih terdaftar.
+            utilisasi = 0.95;
+            dibaca = Date.now();
+            units = [`seneschal-sesi-plan@${s.argumen[1] as string}.service`];
+            return { jenis: "keluar", kode: 0, sinyal: null };
+          },
+        },
+        penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
+        timpa: {
+          unit: { daftarUnitAktif: async () => units },
+          kirimCairn: (async () => []) as Apa,
+        },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      await (r.siklus as Apa).langkah();
+      expect(units).toHaveLength(1); // probe memang terdaftar saat lintasan plafon
+      expect(dihentikan).toEqual([]);
+      expect(st.daftarAuditKuota(20).filter((a) => a.kejadian === "henti_plafon")).toEqual([]);
     } finally {
       st.tutup();
     }
@@ -684,7 +798,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     const st = await bukaStatusDaemon({ dir: status });
     let units: string[] = [];
     let utilisasi = 0.1;
-    let dibaca = Date.now() - 180_000; // basi: sesi baru wajib probe
+    let dibaca = Date.now() - 360_000; // basi: sesi baru wajib probe
     const dihentikan: string[] = [];
     try {
       st.mulaiAlur("T-5", "adamramadhn/seneschal");

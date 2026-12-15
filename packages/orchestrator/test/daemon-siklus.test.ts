@@ -1225,7 +1225,7 @@ describe("kuota mingguan di siklus (fail-closed, ambang, plafon): gerbang sebelu
         k.st.bacaan = k.baru(30);
       },
     });
-    k.st.bacaan = { ...k.baru(30), dibaca: k.st.t - 120_000 };
+    k.st.bacaan = { ...k.baru(30), dibaca: k.st.t - 6 * 60_000 };
     const d = await dunia({ kuota: k.g });
     k.ref.siklus = d.s;
     d.status.mulaiAlur("T-91", REPO);
