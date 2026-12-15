@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BARIS_HENTI_PLAFON_MAKS,
   type BacaanKuota,
   GalatKuota,
   GerbangKuota,
@@ -9,6 +10,7 @@ import {
   PenghitungProbe,
   StatusDaemon,
   UMUR_MAKS_MS,
+  UMUR_MULAI_MS,
   UMUR_SEGAR_MS,
 } from "../src/index.js";
 import { dirSementara, pasangBersih } from "./penjadwal-bantu.js";
@@ -18,6 +20,8 @@ pasangBersih();
 const T0 = Date.UTC(2026, 11, 12, 3, 0, 0);
 const RESET_S = T0 / 1000 + 3 * 86_400;
 const MENIT = 60_000;
+/** Umur bacaan yang tak lagi segar untuk memulai sesi (> `UMUR_MULAI_MS`, 5 menit). */
+const BASI_MS = UMUR_MULAI_MS + 1000;
 
 /** Dunia tiruan: jam, berkas bacaan (nilai/galat), probe, sesi berjalan, audit DB sungguhan (SQLite memori). */
 function dunia(
@@ -210,7 +214,7 @@ describe("GerbangKuota: tak terbaca (3 gagal beruntun, > 5 menit, bentuk rusak) 
   });
 });
 
-describe("GerbangKuota.gerbangMulai: bacaan ≤ 60 dtk atau SATU probe; probe tanpa bacaan lebih baru = gagal", () => {
+describe("GerbangKuota.gerbangMulai: bacaan ≤ 5 menit atau SATU probe; probe tanpa bacaan lebih baru = gagal", () => {
   it("bacaan segar di bawah ambang → boleh, tanpa probe", async () => {
     const d = dunia();
     d.tulis(20, 10_000);
@@ -218,18 +222,18 @@ describe("GerbangKuota.gerbangMulai: bacaan ≤ 60 dtk atau SATU probe; probe ta
     expect(d.probe.n).toBe(0);
   });
 
-  it("bacaan 90 dtk (tak segar) → baca ulang berkas dahulu; bila berkas sudah lebih baru tak ada probe", async () => {
+  it("bacaan > 5 menit (tak segar) → baca ulang berkas dahulu; bila berkas sudah lebih baru tak ada probe", async () => {
     const d = dunia();
-    d.tulis(20, 90_000);
+    d.tulis(20, BASI_MS);
     await d.g.pantau();
     d.tulis(21, 5_000); // egress menulis bacaan baru sejak cache
     expect(await d.g.gerbangMulai()).toEqual({ boleh: true });
     expect(d.probe.n).toBe(0);
   });
 
-  it("bacaan 90 dtk dan berkas tak berubah → tepat SATU probe; probe memunculkan bacaan baru → boleh", async () => {
+  it("bacaan > 5 menit dan berkas tak berubah → tepat SATU probe; probe memunculkan bacaan baru → boleh", async () => {
     const d = dunia();
-    d.tulis(20, 90_000);
+    d.tulis(20, BASI_MS);
     d.probe.efek = () => void d.tulis(22, 1000);
     expect(await d.g.gerbangMulai()).toEqual({ boleh: true });
     expect(d.probe.n).toBe(1);
@@ -238,7 +242,7 @@ describe("GerbangKuota.gerbangMulai: bacaan ≤ 60 dtk atau SATU probe; probe ta
 
   it("probe tanpa bacaan lebih baru = percobaan gagal; 3 kali beruntun → tak_terbaca dan sesi ditahan", async () => {
     const d = dunia();
-    d.tulis(20, 90_000);
+    d.tulis(20, BASI_MS);
     for (let i = 1; i <= 3; i++) {
       d.maju(JEDA_PROBE_MIN_MS); // melewati jarak minimum (di atas backoff 1, 2 menit)
       expect(await d.g.gerbangMulai(), `percobaan ${i}`).toEqual({
@@ -256,7 +260,7 @@ describe("GerbangKuota.gerbangMulai: bacaan ≤ 60 dtk atau SATU probe; probe ta
 
   it("galat tulis anggaran probe (kunci/IO) tak membuat probe jalan: dilempar ke pemanggil (siklus menahan)", async () => {
     const d = dunia();
-    d.tulis(20, 90_000);
+    d.tulis(20, BASI_MS);
     const g = new GerbangKuota({
       baca: () => {
         throw new GalatKuota("akses", "x");
@@ -308,14 +312,14 @@ describe("GerbangKuota: anggaran probe (24/hari, terpisah dari SESI_PER_HARI)", 
 
   it("anggaran 0 → tak pernah probe", async () => {
     const d = dunia({ probeMaks: 0 });
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
     expect(d.probe.n).toBe(0);
   });
 
   it("probe hanya SATU pada satu waktu (panggilan serentak tak melipatgandakan probe)", async () => {
     const d = dunia();
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     let selesai: () => void = () => {};
     const tunggu = new Promise<void>((r) => (selesai = r));
     let jalan = 0;
@@ -749,20 +753,20 @@ describe("GerbangKuota: jeda ambang BERTAHAN lintas restart (DB), dua nilai sakl
 describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih dulu dari DB, hasil henti", () => {
   it("probe gagal → backoff 1, 2, 4, 8 menit (plafon 60); dalam backoff TANPA anggaran terpakai; probe berhasil mereset", async () => {
     const d = dunia({ probeMaks: 1000 });
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     const jeda: number[] = [];
     let n = 0;
     for (let i = 0; i < 9; i++) {
-      d.tulis(10, 120_000); // bacaan basi-tapi-terbaca; probe tak menolong
+      d.tulis(10, BASI_MS); // bacaan basi-tapi-terbaca; probe tak menolong
       const sebelum = d.probe.n;
       // maju sampai tepat sebelum backoff/jarak minimum berakhir (yang terlama): tak ada probe
       if (i > 0) {
         d.maju(Math.max(jeda[i - 1] as number, JEDA_PROBE_MIN_MS / MENIT) * MENIT - 1000);
-        d.tulis(10, 120_000);
+        d.tulis(10, BASI_MS);
         await d.g.gerbangMulai();
         expect(d.probe.n, `dalam backoff ${i}`).toBe(sebelum);
         d.maju(1000);
-        d.tulis(10, 120_000);
+        d.tulis(10, BASI_MS);
       }
       await d.g.gerbangMulai();
       expect(d.probe.n).toBe(sebelum + 1);
@@ -774,11 +778,11 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
     // probe berhasil → backoff direset
     d.maju(61 * MENIT);
     d.probe.efek = () => void d.tulis(10, 100);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     await d.g.gerbangMulai();
     d.probe.efek = undefined;
     d.maju(JEDA_PROBE_MIN_MS);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     const sebelum = d.probe.n;
     await d.g.gerbangMulai();
     expect(d.probe.n).toBe(sebelum + 1); // boleh lagi (bukan menunggu backoff lama)
@@ -796,7 +800,7 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
       },
     });
     while (d.sekarang() - awal < jendelaMs) {
-      d.tulis(10, 120_000);
+      d.tulis(10, BASI_MS);
       await g.gerbangMulai();
       d.maju(30_000);
     }
@@ -809,37 +813,38 @@ describe("GerbangKuota: backoff probe, slot plan dipakai perencana, plafon lebih
   it("jarak minimum juga berlaku sesudah probe BERHASIL (bukan hanya sesudah gagal); tepat di batas boleh lagi", async () => {
     const d = dunia();
     d.probe.efek = () => void d.tulis(10, 100);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     await d.g.gerbangMulai();
     expect(d.probe.n).toBe(1);
     // Bacaan menua lagi, tetapi belum 20 menit sejak probe: tak ada probe baru (tanpa anggaran).
     d.maju(JEDA_PROBE_MIN_MS - 1000);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     await d.g.gerbangMulai();
     expect(d.probe.n).toBe(1);
     expect(d.anggaran.sisa()).toBe(23);
     d.maju(1000);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     await d.g.gerbangMulai();
     expect(d.probe.n).toBe(2);
   });
 
   it("slot plan dipegang perencana: probe ditunda TANPA anggaran dan TANPA dihitung gagal (tak jadi tak_terbaca karenanya)", async () => {
     const d = dunia({ slotBebas: async () => false });
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     for (let i = 0; i < 5; i++) {
       d.maju(1000);
-      d.tulis(10, 120_000);
+      d.tulis(10, BASI_MS);
       expect((await d.g.gerbangMulai()).boleh).toBe(false);
     }
     expect(d.probe.n).toBe(0);
     expect(d.anggaran.sisa()).toBe(24);
     expect(d.catatan).toContainEqual({ kejadian: "kuota_probe_ditunda", sebab: "slot_dipakai" });
-    expect(d.g.ringkasan().status).toBe("normal"); // 0 kegagalan terhitung
+    // Tak terbaca hanya karena bacaan basi (> 5 menit), bukan karena kegagalan probe/baca yang terhitung.
+    expect(d.audit().find((a) => a.kejadian === "tak_terbaca_masuk")?.sebab).toBe("basi");
     // slot bebas lagi → probe jalan
     const g2 = d.buat({ slotProbeBebas: async () => true });
     d.probe.efek = () => void d.tulis(10, 100);
-    d.tulis(10, 120_000);
+    d.tulis(10, BASI_MS);
     expect(await g2.gerbangMulai()).toEqual({ boleh: true });
     expect(d.probe.n).toBe(1);
   });
@@ -1004,5 +1009,193 @@ describe("GerbangKuota: reboot saat jeda ambang (berkas bacaan hilang), galat DB
       expect(a, nama).toMatchObject({ sebab: "daftar_unit_gagal", utilisasi: 90 });
       expect(a?.gagal, nama).toBe(nama === "melempar" ? 2 : 0);
     }
+  });
+});
+
+describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry henti tetap tiap lintasan", () => {
+  /** Satu lintasan pemantau pada bacaan segar `persen` (jam maju 60 dtk). */
+  const lintasan = async (d: ReturnType<typeof dunia>, g: GerbangKuota, persen: number) => {
+    d.maju(UMUR_SEGAR_MS);
+    d.tulis(persen);
+    await g.pantau(true);
+  };
+  const baris = (d: ReturnType<typeof dunia>) =>
+    d.audit().filter((a) => a.kejadian === "henti_plafon");
+
+  it("daftar unit gagal terus selama ≥ plafon: 10 lintasan → SATU baris, henti dicoba tiap lintasan", async () => {
+    const d = dunia({ berjalan: 1 });
+    let percobaan = 0;
+    const g = d.buat({
+      hentikanSemua: async () => {
+        percobaan++;
+        return { dihentikan: 0, gagal: 0, galatDaftar: true };
+      },
+    });
+    for (let i = 0; i < 10; i++) await lintasan(d, g, 90);
+    expect(percobaan).toBe(10);
+    expect(baris(d)).toHaveLength(1);
+    expect(baris(d)[0]).toMatchObject({ sebab: "daftar_unit_gagal", gagal: 0, utilisasi: 90 });
+  });
+
+  it("hasil berubah material → baris baru (gagal → semua berhenti; jumlah gagal berubah); hasil sama tak menambah", async () => {
+    const d = dunia({ berjalan: 3 });
+    const hasil = [
+      { dihentikan: 1, gagal: 2 },
+      { dihentikan: 1, gagal: 2 },
+      { dihentikan: 2, gagal: 1 },
+      { dihentikan: 3, gagal: 0 },
+      { dihentikan: 3, gagal: 0 },
+    ];
+    let i = 0;
+    const g = d.buat({ hentikanSemua: async () => hasil[i++] as (typeof hasil)[number] });
+    for (let n = 0; n < hasil.length; n++) await lintasan(d, g, 90);
+    expect(baris(d).map((a) => a.gagal)).toEqual([2, 1, 0]);
+  });
+
+  it("batas keras per episode: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris, henti tetap dicoba", async () => {
+    const d = dunia({ berjalan: 1 });
+    let percobaan = 0;
+    const g = d.buat({
+      hentikanSemua: async () => ({ dihentikan: 0, gagal: ++percobaan }),
+    });
+    for (let n = 0; n < BARIS_HENTI_PLAFON_MAKS + 15; n++) await lintasan(d, g, 90);
+    expect(percobaan).toBe(BARIS_HENTI_PLAFON_MAKS + 15);
+    expect(baris(d)).toHaveLength(BARIS_HENTI_PLAFON_MAKS);
+  });
+
+  it("episode berakhir oleh bacaan < plafon atau lewat resetsAt → episode baru menulis baris lagi", async () => {
+    const d = dunia({ berjalan: 1 });
+    const g = d.buat({
+      hentikanSemua: async () => ({ dihentikan: 0, gagal: 1 }),
+    });
+    await lintasan(d, g, 90);
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(1);
+    await lintasan(d, g, 70); // di bawah plafon: episode selesai
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(2);
+    // Lewat resetsAt (jendela baru): episode baru walau tak pernah turun di bawah plafon.
+    d.maju(4 * 86_400_000);
+    d.tulis(90, 0, d.sekarang() / 1000 + 86_400);
+    await g.pantau(true);
+    expect(baris(d)).toHaveLength(3);
+  });
+});
+
+describe("GerbangKuota: saklar ambang-dinaikkan sesudah reboot (tanpa bacaan di memori), pelepasan wajib bacaan segar", () => {
+  /** Masuk jeda ambang (bacaan 65%, ambang 60), lalu "reboot": berkas hilang, 10 menit, gerbang baru dari DB. */
+  async function sesudahReboot(lepas: boolean) {
+    const d = dunia({ lepas });
+    d.tulis(65, 1000);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    d.maju(10 * MENIT);
+    d.hilang();
+    return { d, g2: d.buat() };
+  }
+
+  it("saklar=1 + ambang dinaikkan di atas bacaan tersimpan → probe diizinkan; bacaan SEGAR dari probe < ambang melepas (ambang_diubah)", async () => {
+    const { d, g2 } = await sesudahReboot(true);
+    await g2.aturAmbang(70, 1);
+    expect(g2.ringkasan().status).toBe("ambang"); // tanpa bacaan segar belum dilepas
+    d.probe.efek = () => void d.tulis(66, 500);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: true });
+    expect(d.probe.n).toBe(1);
+    expect(d.audit().at(-1)).toMatchObject({ kejadian: "keluar_ambang", sebab: "ambang_diubah" });
+  });
+
+  it("probe memberi bacaan segar yang masih ≥ ambang baru → tetap ditahan (pelepasan butuh bacaan segar di bawah ambang)", async () => {
+    const { d, g2 } = await sesudahReboot(true);
+    await g2.aturAmbang(70, 1);
+    d.probe.efek = () => void d.tulis(72, 500);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(1);
+    expect(d.kejadian()).not.toContain("keluar_ambang");
+  });
+
+  it("saklar=0: perilaku tak berubah (tak ada probe, tak lepas)", async () => {
+    const { d, g2 } = await sesudahReboot(false);
+    await g2.aturAmbang(70, 1);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(0);
+  });
+
+  it("saklar=1 tetapi ambang tak dinaikkan, atau dinaikkan tak melewati utilisasi tersimpan → tanpa probe", async () => {
+    const { d, g2 } = await sesudahReboot(true);
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    await g2.aturAmbang(65, 1); // naik dari 60 tetapi utilisasi tersimpan 65 belum di bawahnya
+    expect(await g2.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(d.probe.n).toBe(0);
+  });
+
+  it("G22: bacaan basi (> 5 menit) tak melepas walau ambang dinaikkan; bacaan 4 menit (≤ 5 menit) melepas", async () => {
+    const basi = dunia({ lepas: true });
+    basi.tulis(65, 1000);
+    await basi.g.gerbangMulai();
+    basi.maju(5 * MENIT + 1000); // bacaan 5 menit 2 dtk
+    await basi.g.aturAmbang(70, 1);
+    expect(basi.g.ringkasan().status).toBe("ambang");
+    expect(basi.kejadian()).not.toContain("keluar_ambang");
+
+    const segar = dunia({ lepas: true });
+    segar.tulis(65, 1000);
+    await segar.g.gerbangMulai();
+    segar.maju(4 * MENIT); // di atas cache 60 dtk, di bawah 5 menit
+    expect((await segar.g.aturAmbang(70, 1)).status).toBe("normal");
+    expect(segar.audit().at(-1)).toMatchObject({
+      kejadian: "keluar_ambang",
+      sebab: "ambang_diubah",
+    });
+  });
+});
+
+describe("GerbangKuota: umur bacaan untuk MEMULAI sesi 5 menit; pemantau tetap membaca tiap ~60 dtk", () => {
+  it("bacaan 4 menit cukup untuk memulai (tanpa probe); 5 menit + 1 dtk tak cukup", async () => {
+    const d = dunia();
+    d.tulis(20, 4 * MENIT);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: true });
+    expect(d.probe.n).toBe(0);
+    const e = dunia();
+    e.tulis(20, UMUR_MULAI_MS + 1000);
+    e.probe.efek = undefined;
+    expect(await e.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
+    expect(e.probe.n).toBe(1);
+  });
+
+  it("pemantau plafon membaca ulang tiap 60 dtk dan bertindak pada bacaan sah yang berumur 4 menit", async () => {
+    const d = dunia({ berjalan: 2 });
+    d.tulis(50, 290_000);
+    await d.g.pantau();
+    d.maju(UMUR_SEGAR_MS);
+    d.tulis(90, 230_000); // bacaan sah, tak lagi "baru" untuk memulai sesi baru, tetapi plafon tetap bertindak
+    await d.g.pantau();
+    expect(d.baca.n).toBe(2);
+    expect(d.henti.n).toBe(1);
+  });
+});
+
+describe("GerbangKuota: persist pelepasan jeda gagal (G16)", () => {
+  it("keluarJedaAmbangKuota melempar → jeda TETAP (tanpa lepas di memori, tanpa audit lepas); lepas saat DB pulih", async () => {
+    const d = dunia();
+    d.tulis(65, 1000);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    let rusak = true;
+    const statusRusak = Object.create(d.status) as typeof d.status;
+    statusRusak.keluarJedaAmbangKuota = (a) => {
+      if (rusak) throw new Error("db");
+      return d.status.keluarJedaAmbangKuota(a);
+    };
+    const g = d.buat({ status: statusRusak });
+    d.maju(4 * 86_400_000); // sesudah resetsAt
+    d.tulis(10, 0, d.sekarang() / 1000 + 86_400);
+    expect(await g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_AMBANG" });
+    expect(g.ringkasan().status).toBe("ambang");
+    expect(d.status.jedaAmbangKuota()).not.toBeNull();
+    expect(d.kejadian()).not.toContain("keluar_ambang");
+    expect(d.catatan).toContainEqual({ kejadian: "kuota_jeda_gagal_disimpan", aksi: "keluar" });
+    rusak = false;
+    d.maju(UMUR_SEGAR_MS);
+    d.tulis(10, 0, d.sekarang() / 1000 + 86_400);
+    expect(await g.gerbangMulai()).toEqual({ boleh: true });
+    expect(d.audit().at(-1)).toMatchObject({ kejadian: "keluar_ambang", sebab: "reset" });
   });
 });

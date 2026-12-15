@@ -4,6 +4,7 @@ import {
   GalatKuota,
   persenKuota,
   UMUR_MAKS_MS,
+  UMUR_MULAI_MS,
   UMUR_SEGAR_MS,
 } from "../penjadwal/kuota.js";
 import type { PenghitungProbe } from "../penjadwal/probe.js";
@@ -34,7 +35,9 @@ export const BACKOFF_PROBE_MAKS_MS = 60 * 60_000;
  * Jarak minimum antar peluncuran probe (konstanta, bukan env): berlaku di atas backoff, juga sesudah probe yang
  * berhasil. Tanpa ini kegagalan start beruntun menghabiskan anggaran 24/hari dalam ~30 menit.
  */
-export const JEDA_PROBE_MIN_MS = 20 * 60_000;
+export const JEDA_PROBE_MIN_MS = 10 * 60_000;
+/** Maks baris audit `henti_plafon` per episode plafon (retry henti tetap tiap lintasan; hanya audit yang dibatasi). */
+export const BARIS_HENTI_PLAFON_MAKS = 10;
 
 export interface RingkasanKuota {
   terbaca: boolean;
@@ -106,6 +109,12 @@ export class GerbangKuota {
   private takTerbacaDicatat = false;
   private sedangProbe = false;
   private sedangHenti = false;
+  /**
+   * Episode plafon (memori; restart = satu baris tambahan itu wajar): audit `henti_plafon` ditulis saat episode mulai
+   * dan hanya saat hasilnya berubah material (`jejak`: jumlah gagal + galat daftar), maks `BARIS_HENTI_PLAFON_MAKS`.
+   * Berakhir oleh bacaan < plafon atau lewat `resetsAt` bacaan pembuka.
+   */
+  private episodePlafon: { akhirMs: number; baris: number; jejak: string } | null = null;
 
   /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
   private probeGagal = 0;
@@ -179,7 +188,7 @@ export class GerbangKuota {
     return Math.min(this.ambangTersimpan(), this.o.plafon);
   }
 
-  /** `true` = galat baca (sudah dihitung gagal). Cache 60 dtk kecuali `paksa`. */
+  /** `true` = galat baca (sudah dihitung gagal). Cache 60 dtk (`UMUR_SEGAR_MS`, selang baca ulang) kecuali `paksa`. */
   private baca(now: number, paksa = false): "dilewati" | "ok" | "galat" {
     if (!paksa && now - this.bacaTerakhirMs < UMUR_SEGAR_MS) return "dilewati";
     this.bacaTerakhirMs = now;
@@ -209,7 +218,7 @@ export class GerbangKuota {
   }
 
   private segar(now: number): boolean {
-    return this.terbaik !== null && !this.bentukBuruk && now - this.terbaik.dibaca <= UMUR_SEGAR_MS;
+    return this.terbaik !== null && !this.bentukBuruk && now - this.terbaik.dibaca <= UMUR_MULAI_MS;
   }
 
   private sebelumReset(now: number): boolean {
@@ -297,11 +306,14 @@ export class GerbangKuota {
   /**
    * Bagian saklar yang sama: sebelum `resetsAt` utilisasi hanya naik, jadi tanpa perubahan ambang tak ada gunanya
    * probe. Bila bacaan terakhir sudah DI BAWAH ambang (efektif) sekarang, jeda mungkin basi → probe diizinkan.
+   * Tanpa bacaan di memori (mis. `/run` kosong sesudah reboot) dipakai bacaan yang tersimpan bersama jeda; pelepasan
+   * sendiri tetap menuntut bacaan SEGAR (`lepasBilaAmbangDinaikkan`).
    */
   private bolehProbeSebelumReset(): boolean {
-    if (!this.lepasDinaikkan || !this.terbaik || !this.jedaAmbang) return false;
+    if (!this.lepasDinaikkan || !this.jedaAmbang) return false;
     const ambang = this.ambangEfektif();
-    return ambang > this.jedaAmbang.ambangMasuk && persenKuota(this.terbaik.utilisasi) < ambang;
+    const persen = this.terbaik ? persenKuota(this.terbaik.utilisasi) : this.jedaAmbang.utilisasi;
+    return ambang > this.jedaAmbang.ambangMasuk && persen < ambang;
   }
 
   /** Terapkan keadaan dari bacaan terbaik: audit tak-terbaca, plafon (henti paksa), masuk/keluar jeda ambang. */
@@ -327,7 +339,8 @@ export class GerbangKuota {
     if (!b || this.takTerbacaMentah(now)) return;
     const persen = persenKuota(b.utilisasi);
     // Plafon DULU, sebelum membaca ambang dari DB: galat DB tak boleh melewatkan henti paksa.
-    if (persen >= this.o.plafon) await this.hentiPlafon(persen);
+    if (persen >= this.o.plafon) await this.hentiPlafon(persen, b.resetsAt * 1000, now);
+    else this.episodePlafon = null;
     const ambang = this.ambangEfektif();
     if (this.jedaAmbang === null) {
       if (persen >= ambang) this.masukAmbang(b, persen, ambang);
@@ -350,7 +363,7 @@ export class GerbangKuota {
     return now - this.terbaik.dibaca > UMUR_MAKS_MS ? "basi" : "tak_diketahui";
   }
 
-  private async hentiPlafon(persen: number): Promise<void> {
+  private async hentiPlafon(persen: number, resetsAtMs: number, now: number): Promise<void> {
     if (this.sedangHenti) return;
     this.sedangHenti = true;
     try {
@@ -364,6 +377,12 @@ export class GerbangKuota {
         h = { dihentikan: 0, gagal: n, galatDaftar: true };
         this.catat({ kejadian: "kuota_henti_plafon_gagal" });
       }
+      // Retry henti tiap lintasan, tetapi audit sekali per episode + saat hasil berubah material (anti-banjir).
+      if (this.episodePlafon && now >= this.episodePlafon.akhirMs) this.episodePlafon = null;
+      const jejak = `${h.gagal}|${h.galatDaftar === true}`;
+      const e = this.episodePlafon;
+      if (e && (e.jejak === jejak || e.baris >= BARIS_HENTI_PLAFON_MAKS)) return;
+      this.episodePlafon = { akhirMs: e?.akhirMs ?? resetsAtMs, baris: (e?.baris ?? 0) + 1, jejak };
       this.audit("henti_plafon", {
         utilisasi: persen,
         baru: this.o.plafon,
@@ -389,7 +408,7 @@ export class GerbangKuota {
   }
 
   /**
-   * Gerbang SEBELUM memulai sesi baru (pekerja/reviewer/perencana): wajib bacaan ≤ 60 dtk. Tak segar → baca ulang
+   * Gerbang SEBELUM memulai sesi baru (pekerja/reviewer/perencana): wajib bacaan ≤ 5 menit (`UMUR_MULAI_MS`). Tak segar → baca ulang
    * berkas; masih tak segar → SATU probe (anggaran terpisah, bukan `SESI_PER_HARI`) lalu baca ulang. Probe tanpa
    * bacaan lebih baru = percobaan gagal. Sebelum `resetsAt` saat jeda ambang: tanpa probe.
    */

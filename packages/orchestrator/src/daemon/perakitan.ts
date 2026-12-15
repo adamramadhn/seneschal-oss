@@ -508,7 +508,8 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         try {
           for (const n of await unitGerbang.daftarUnitAktif()) {
             const u = parseNamaUnit(n);
-            if (u) id.add(u.id);
+            // Probe bukan sesi kerja: tak dihitung (jalur plafon tak menulis audit `jumlah: 0` selama probe).
+            if (u && !idProbe.has(u.id)) id.add(u.id);
           }
         } catch {
           // Daftar unit gagal dibaca (mis. sesudah restart: `berjalan()` kosong, sesi nyata hanya ada sebagai
