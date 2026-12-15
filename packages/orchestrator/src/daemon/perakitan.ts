@@ -24,17 +24,26 @@ import type { Peluncur } from "../peluncur.js";
 import { PenghitungHarian, SESI_PER_HARI_BAWAAN } from "../penjadwal/harian.js";
 import { KendaliJeda } from "../penjadwal/jeda.js";
 import {
+  type BacaanKuota,
+  BERKAS_KUOTA_BAWAAN,
+  bacaBerkasKuota,
+  PLAFON_KUOTA_BAWAAN,
+} from "../penjadwal/kuota.js";
+import {
   buatPeluncurSystemd,
   daftarkanPeluncurSystemd,
   JALUR_SPOOL_BAWAAN,
 } from "../penjadwal/peluncur-systemd.js";
-import { SLOT, type Slot } from "../penjadwal/slot.js";
+import { PenghitungProbe, PROBE_PER_HARI_BAWAAN } from "../penjadwal/probe.js";
+import { type PenghentiSesi, parseNamaUnit, SLOT, type Slot } from "../penjadwal/slot.js";
 import { gerbangSumberDaya, sumberSumberDayaLokal } from "../penjadwal/sumberdaya.js";
 import { PenghentiSesiSystemd, SumberUnitSystemd } from "../penjadwal/systemd.js";
 import { ServerPwa } from "../pwa/server.js";
 import type { SlotSandbox } from "../reviewer/sandbox.js";
+import { GerbangKuota } from "./gerbang-kuota.js";
 import { JALUR_JEMBATAN_BAWAAN, JembatanSlot } from "./jembatan.js";
 import { envGhDaemon, GalatDaemon, type SiapkanPerakitan } from "./masuk.js";
+import { pelaksanaProbe } from "./probe.js";
 import { alarmJournal, PenyediaPwaDaemon, sumberArahanDaemon, sumberTugasDaemon } from "./pwa.js";
 import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } from "./siklus.js";
 
@@ -47,6 +56,9 @@ import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } fr
  * hanya dipegang egress). Jembatan MCP per slot (PR-2): `JembatanSlot` (token `cairn-agent-token`), kapabilitas
  * pekerja p1/p2 diterbitkan di peluncur. Server PWA + `henti_paksa` (PR-3) menyusul.
  */
+
+/** Interval pemantau kuota mandiri (sama dengan masa cache bacaan). */
+export const PANTAU_KUOTA_MS = 60_000;
 
 /** Direktori socket API PWA (A2, `tmpfiles.d/seneschal-pwa.conf`): `<dir>/pwa.sock`. */
 export const JALUR_PWA_BAWAAN = "/run/seneschal/pwa";
@@ -112,6 +124,16 @@ export interface OpsiPerakitan {
   pabrikPeluncur?: PabrikPeluncur;
   /** Tes: penimpa konfigurasi siklus akhir (mis. sumber unit, Cairn palsu). */
   timpa?: Partial<KonfigSiklus>;
+  /** Berkas bacaan kuota egress (bawaan `/run/seneschal/kuota/7d.json`). */
+  berkasKuota?: string;
+  /** Tes: uid `seneschal-egress` pengganti (bawaan: dari passwd; user wajib ada). */
+  uidEgress?: number;
+  /** Tes: pembaca bacaan kuota pengganti (bawaan: `bacaBerkasKuota` atas `berkasKuota`). */
+  bacaKuota?: (sekarangMs: number) => BacaanKuota;
+  /** Tes: peluncur probe pengganti (bawaan: `buatPeluncurSystemd({slot: "plan", probe: true})`). */
+  peluncurProbe?: Peluncur;
+  /** Tes: penghenti unit pengganti (bawaan: `PenghentiSesiSystemd`, `systemctl stop`). */
+  penghenti?: PenghentiSesi;
 }
 
 export interface KonfigPerakitan {
@@ -127,13 +149,22 @@ export interface KonfigPerakitan {
   pwaUser: string;
   /** Opsional: jalur cgroup v2 persis unit PWA (A3), mis. `/system.slice/hermes-client.service`. */
   pwaCgroup?: string;
+  /** Plafon kuota mingguan (persen, 1..100): ≥ ini semua sesi dihentikan paksa; batas atas ambang UI. */
+  ambangMaks: number;
+  /** Anggaran probe kuota per hari (0..1000), terpisah dari `sesiPerHari`. */
+  probePerHari: number;
+  /** Tafsiran: ambang dinaikkan di atas utilisasi segar melepas jeda ambang (bawaan false). */
+  lepasBilaAmbangDinaikkan: boolean;
 }
 
 /**
  * Konfigurasi non-rahasia khusus perakitan (env drop-in root): `SENESCHAL_AKUN_GITHUB` (wajib),
  * `SENESCHAL_CAIRN_MC2` (`0`/`1`, bawaan 0), `SENESCHAL_SESI_PER_HARI` (0–10000, bawaan 20),
  * `SENESCHAL_WORKFLOW_CI` (opsional), `SENESCHAL_PWA_USER` (bawaan `hermes-pwa`), `SENESCHAL_PWA_CGROUP`
- * (opsional). Salah → `KONFIG_DAEMON_TIDAK_VALID`.
+ * (opsional), `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon kuota mingguan, bulat 1..100, bawaan 80),
+ * `SENESCHAL_PROBE_PER_HARI` (anggaran probe, bulat 0..1000, bawaan 24; tak bisa diatur dari UI),
+ * `SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN` (`0`/`1`, bawaan 0).
+ * Salah → `KONFIG_DAEMON_TIDAK_VALID`.
  */
 export function uraiKonfigPerakitan(
   env: Readonly<Record<string, string | undefined>>,
@@ -159,10 +190,23 @@ export function uraiKonfigPerakitan(
     (!/^\/[A-Za-z0-9@._/-]{1,512}$/.test(cg) || cg.split("/").some((c) => c === "." || c === ".."))
   )
     throw salah("SENESCHAL_PWA_CGROUP tidak valid");
+  const am = env.SENESCHAL_AMBANG_MINGGUAN_MAKS;
+  const ambangMaks = am === undefined ? PLAFON_KUOTA_BAWAAN : Number(am);
+  if (am !== undefined && !(/^[1-9][0-9]{0,2}$/.test(am) && ambangMaks <= 100))
+    throw salah("SENESCHAL_AMBANG_MINGGUAN_MAKS di luar 1..100");
+  const pp = env.SENESCHAL_PROBE_PER_HARI;
+  const probePerHari = pp === undefined ? PROBE_PER_HARI_BAWAAN : Number(pp);
+  if (pp !== undefined && !(/^(0|[1-9][0-9]{0,3})$/.test(pp) && probePerHari <= 1000))
+    throw salah("SENESCHAL_PROBE_PER_HARI di luar 0..1000");
+  const lp = env.SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN ?? "0";
+  if (lp !== "0" && lp !== "1") throw salah("SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN hanya 0/1");
   return {
     akunGithub,
     cairnMc2: mc2 === "1",
     sesiPerHari,
+    ambangMaks,
+    probePerHari,
+    lepasBilaAmbangDinaikkan: lp === "1",
     ...(w && { workflowCI: w }),
     pwaUser,
     ...(cg !== undefined && { pwaCgroup: cg }),
@@ -353,6 +397,10 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       throw new GalatDaemon("PERAKITAN_TIDAK_LENGKAP", "passwd tak terbaca");
     }
     const uidSlot = uidSlotDariPasswd(passwd);
+    // Penulis bacaan kuota yang dipercaya = user `seneschal-egress` (pemilik berkas 7d.json, diperiksa pembaca).
+    const uidEgress = o.uidEgress ?? petaUid(passwd).get("seneschal-egress");
+    if (uidEgress === undefined)
+      throw new GalatDaemon("PERAKITAN_TIDAK_LENGKAP", "user seneschal-egress tidak valid");
     // PWA (PR-3): dipasang hanya bila `/run/seneschal/pwa` ada (tmpfiles A2 dipasang setelah grup PWA ada,
     // prosedur m3); bila ada, user PWA WAJIB valid. Tanpa direktori: tanpa server PWA (daemon tetap terjeda).
     const dirPwa = o.dirPwa ?? JALUR_PWA_BAWAAN;
@@ -439,6 +487,90 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const kendali = new KendaliJeda(k.statusDir);
       const harian = new PenghitungHarian(k.statusDir, kp.sesiPerHari);
       const unit = new SumberUnitSystemd();
+      const penghenti = o.penghenti ?? new PenghentiSesiSystemd();
+      // Gerbang kuota mingguan (ambang runtime + plafon root + probe). Bacaan = berkas egress (tepercaya).
+      const berkasKuota = o.berkasKuota ?? BERKAS_KUOTA_BAWAAN;
+      const baca =
+        o.bacaKuota ??
+        ((sekarangMs: number) =>
+          bacaBerkasKuota(berkasKuota, {
+            uidEgress,
+            gidDaemon: process.getgid?.() ?? -1,
+            sekarangMs,
+          }));
+      const peluncurProbe =
+        o.peluncurProbe ?? buatPeluncurSystemd({ slot: "plan", spool, probe: true });
+      const unitGerbang = o.timpa?.unit ?? unit;
+      // Id sesi probe (acak, dibuat di sini): sesi probe boleh dihentikan tetapi tak dihitung di audit `henti_plafon`.
+      const idProbe = new Set<string>();
+      const jumlahBerjalan = async () => {
+        const id = new Set((siklus?.berjalan() ?? []).map((p) => p.sesi));
+        try {
+          for (const n of await unitGerbang.daftarUnitAktif()) {
+            const u = parseNamaUnit(n);
+            if (u) id.add(u.id);
+          }
+        } catch {
+          // Daftar unit gagal dibaca (mis. sesudah restart: `berjalan()` kosong, sesi nyata hanya ada sebagai
+          // unit): gagal-tertutup, anggap ada ≥ 1 sesi supaya jalur plafon tetap mencoba henti paksa + audit.
+          return Math.max(id.size, 1);
+        }
+        return id.size;
+      };
+      // Henti paksa tanpa menyentuh jeda manual (kuota tak pernah menyetel/menghapusnya): batalkan sesi proses
+      // ini lalu stop semua unit sesi (cgroup, P5). Penahan sesi baru = jeda ambang (`GerbangKuota`).
+      const hentikanSemua = async () => {
+        const dibatalkan = siklus?.batalkanSesi("semua") ?? 0;
+        // Daftar unit gagal dibaca: tetap kembalikan hasil (sesi proses ini sudah dibatalkan) + penanda galat,
+        // supaya audit `henti_plafon` tetap ditulis dengan kegagalan tercatat.
+        let kena: { slot: Slot; id: string }[];
+        try {
+          kena = (await unitGerbang.daftarUnitAktif()).flatMap((n) => parseNamaUnit(n) ?? []);
+        } catch {
+          return { dihentikan: dibatalkan, gagal: 0, galatDaftar: true };
+        }
+        const hasil = await Promise.allSettled(
+          kena.map((u) => penghenti.hentikan(u.slot, u.id, true)),
+        );
+        // Probe tetap dihentikan di atas, tetapi tak masuk hitungan audit (bukan sesi kerja).
+        const dihitung = hasil.filter((_, i) => !idProbe.has((kena[i] as { id: string }).id));
+        const gagal = dihitung.filter((h) => h.status === "rejected").length;
+        return { dihentikan: Math.max(dibatalkan, dihitung.length - gagal), gagal };
+      };
+      // Slot `plan` bebas untuk probe: tak ada perencana berjalan (proses ini) dan tak ada unit di slot itu.
+      const slotProbeBebas = async () => {
+        if ((siklus?.berjalan() ?? []).some((p) => p.slot === "plan")) return false;
+        try {
+          return !(await unitGerbang.daftarUnitAktif()).some(
+            (n) => parseNamaUnit(n)?.slot === "plan",
+          );
+        } catch {
+          return false;
+        }
+      };
+      const gerbangKuota = new GerbangKuota({
+        baca,
+        jam: () => Date.now(),
+        plafon: kp.ambangMaks,
+        lepasBilaAmbangDinaikkan: kp.lepasBilaAmbangDinaikkan,
+        slotProbeBebas,
+        status,
+        anggaran: new PenghitungProbe(k.statusDir, kp.probePerHari),
+        probe: pelaksanaProbe({
+          peluncur: peluncurProbe,
+          dirLog,
+          cwd: cwdNetral,
+          idSesi: () => {
+            const id = randomUUID();
+            idProbe.add(id);
+            return id;
+          },
+          catat,
+        }),
+        jumlahBerjalan,
+        hentikanSemua,
+        catat,
+      });
       const konfig: KonfigSiklus = {
         repo: k.repo,
         project: k.project,
@@ -467,6 +599,7 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           perencana: giliran("perencana", "plan"),
         },
         peluncurSlot,
+        kuota: gerbangKuota,
         idSesi: () => randomUUID(),
         setelahSesi: (slot, sesi) => jembatan.cabut(slot, sesi),
         catat,
@@ -487,7 +620,8 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
                 kendali: konfig.kendali,
                 harian: konfig.harian,
                 unit: konfig.unit ?? unit,
-                penghenti: new PenghentiSesiSystemd(),
+                penghenti,
+                kuota: gerbangKuota,
                 // Alur daemon = sumber PR/head/putaran/kode (Cairn hanya punya `pr`/`head_sha` bila MC2
                 // aktif; tanpa ini task selesai tampil tanpa PR di PWA).
                 tugas: sumberTugasDaemon({
@@ -515,7 +649,22 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
               await hentiJembatan();
               throw e;
             }
+          // Pemantau kuota SENDIRI (~60 dtk), terpisah dari interval siklus dan langkah lambat (Cairn/GitHub/probe):
+          // plafon tetap ditegakkan tepat waktu. Galat dicatat; tak pernah menjatuhkan daemon.
+          let pantauJalan = false;
+          const pemantau = setInterval(() => {
+            if (pantauJalan) return;
+            pantauJalan = true;
+            gerbangKuota
+              .pantau(true)
+              .catch(() => catat({ kejadian: "kuota_pantau_galat" }))
+              .finally(() => {
+                pantauJalan = false;
+              });
+          }, PANTAU_KUOTA_MS);
+          pemantau.unref();
           return async () => {
+            clearInterval(pemantau);
             await Promise.allSettled([pwa?.henti(), hentiJembatan()]);
           };
         },

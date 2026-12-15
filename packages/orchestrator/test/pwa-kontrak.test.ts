@@ -5,6 +5,7 @@ import {
   type ArahanPwa,
   BATAS_MAKS_HARIAN,
   jawabanSah,
+  type KuotaPwa,
   MAKS_BYTE_ARAHAN,
   PenghitungHarian,
   type SEBAB_JEDA,
@@ -61,14 +62,14 @@ describe("uraiPermintaan", () => {
       });
   });
 
-  it("C6: v ada tetapi bukan 1/2/3 → VERSI_TIDAK_DIDUKUNG tanpa v (amplop v1), id tetap digemakan", () => {
-    for (const v of [4, 0, "1", "2", "3", 1.5, null])
+  it("C6: v ada tetapi bukan 1/2/3/4 → VERSI_TIDAK_DIDUKUNG tanpa v (amplop v1), id tetap digemakan", () => {
+    for (const v of [5, 0, "1", "2", "3", 1.5, null])
       expect(uraiPermintaan(j({ v, id: "x", op: "status" }))).toEqual({
         ok: false,
         id: "x",
         kode: "VERSI_TIDAK_DIDUKUNG",
       });
-    expect(uraiPermintaan(j({ v: 4, id: "a b", op: "status" })).ok).toBe(false);
+    expect(uraiPermintaan(j({ v: 5, id: "a b", op: "status" })).ok).toBe(false);
     // Galat sesudah versi terbaca membawa `v` (amplop memakai versi permintaan).
     expect(uraiPermintaan(j({ v: 2, id: "x", op: "nggak" }))).toEqual({
       ok: false,
@@ -490,7 +491,7 @@ describe("v3 arahan (kontrak)", () => {
   });
 
   it("serialisasiJawaban: v2 tugas tetap v2 (bukan proyeksi v1) walau versi terbaru 3; arahan diteruskan", () => {
-    expect(VERSI_API_PWA).toBe(3);
+    expect(VERSI_API_PWA).toBe(4);
     expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 2)).toBe(j({ tugas: [tugas()] }));
     expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 3)).toBe(j({ tugas: [tugas()] }));
     expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 1)).toBe(
@@ -501,5 +502,183 @@ describe("v3 arahan (kontrak)", () => {
     expect(serialisasiJawaban("arahan_daftar", { arahan: [daftar()] }, 3)).toBe(
       j({ arahan: [daftar()] }),
     );
+  });
+});
+
+describe("kontrak v4: kuota + atur_ambang; v1-v3 TIDAK berubah (byte demi byte)", () => {
+  const kuota = (o: Partial<KuotaPwa> = {}): KuotaPwa => ({
+    terbaca: true,
+    utilisasiPersen: 71.3,
+    resetsAt: "2026-12-14T09:00:00.000Z",
+    umurBacaanMs: 1500,
+    ambang: 60,
+    ambangTersimpan: 60,
+    plafon: 80,
+    status: "ambang",
+    jedaManual: false,
+    probeSisaHariIni: 20,
+    probeMaksHarian: 24,
+    ...o,
+  });
+
+  it("VERSI_API_PWA = 4; op v4 hanya pada v4, v1-v3 → OP_TIDAK_DIKENAL (dengan versi permintaan)", () => {
+    expect(VERSI_API_PWA).toBe(4);
+    for (const v of [1, 2, 3])
+      for (const [op, arg] of [
+        ["kuota", undefined],
+        ["atur_ambang", { ambang: 60 }],
+      ] as const)
+        expect(uraiPermintaan(j({ v, id: "x", op, ...(arg && { arg }) }))).toEqual({
+          ok: false,
+          id: "x",
+          v,
+          kode: "OP_TIDAK_DIKENAL",
+        });
+  });
+
+  it("parse v4: kuota tanpa arg; atur_ambang {ambang: bulat 1..100} persis", () => {
+    expect(uraiPermintaan(j({ v: 4, id: "x", op: "kuota" }))).toEqual({
+      ok: true,
+      minta: { v: 4, id: "x", op: "kuota" },
+    });
+    for (const ambang of [1, 60, 100])
+      expect(uraiPermintaan(j({ v: 4, id: "x", op: "atur_ambang", arg: { ambang } }))).toEqual({
+        ok: true,
+        minta: { v: 4, id: "x", op: "atur_ambang", ambang },
+      });
+    for (const arg of [
+      undefined,
+      {},
+      { ambang: 0 },
+      { ambang: 101 },
+      { ambang: 60.5 },
+      { ambang: "60" },
+      { ambang: null },
+      { ambang: 1e21 },
+      { ambang: 60, plafon: 90 },
+      [60],
+      null,
+    ])
+      expect(
+        uraiPermintaan(j({ v: 4, id: "x", op: "atur_ambang", ...(arg !== undefined && { arg }) })),
+        j(arg),
+      ).toEqual({ ok: false, id: "x", v: 4, kode: "ARG_TIDAK_VALID" });
+    expect(uraiPermintaan(j({ v: 4, id: "x", op: "kuota", arg: {} }))).toMatchObject({
+      ok: false,
+      kode: "ARG_TIDAK_VALID",
+    });
+  });
+
+  it("op lama pada v4 sama persis dengan v3 (status/tugas/jeda/arahan tetap diterima)", () => {
+    for (const op of ["status", "tugas", "jeda", "lanjut", "reset_harian"])
+      expect(uraiPermintaan(j({ v: 4, id: "x", op }))).toEqual({
+        ok: true,
+        minta: { v: 4, id: "x", op },
+      });
+    expect(
+      uraiPermintaan(j({ v: 4, id: "x", op: "henti_paksa", arg: { slot: "rev" } })),
+    ).toMatchObject({ ok: true });
+  });
+
+  it("jawabanSah kuota: bentuk persis; hanya v4", () => {
+    expect(jawabanSah("kuota", kuota(), 4)).toBe(true);
+    expect(jawabanSah("atur_ambang", kuota(), 4)).toBe(true);
+    for (const v of [1, 2, 3] as const) expect(jawabanSah("kuota", kuota(), v)).toBe(false);
+    // tak terbaca: bacaan boleh null semua (belum pernah ada) atau berisi bacaan basi
+    expect(
+      jawabanSah(
+        "kuota",
+        kuota({
+          terbaca: false,
+          status: "tak_terbaca",
+          utilisasiPersen: null,
+          resetsAt: null,
+          umurBacaanMs: null,
+        }),
+        4,
+      ),
+    ).toBe(true);
+    expect(jawabanSah("kuota", kuota({ terbaca: false, status: "tak_terbaca" }), 4)).toBe(true);
+    // ambang efektif ≠ plafon turun: min(tersimpan 75, plafon 50) = 50
+    expect(jawabanSah("kuota", kuota({ ambang: 50, ambangTersimpan: 75, plafon: 50 }), 4)).toBe(
+      true,
+    );
+  });
+
+  it.each<[string, unknown]>([
+    ["kunci tambahan", { ...kuota(), x: 1 }],
+    ["kunci hilang", (({ plafon: _p, ...r }) => r)(kuota())],
+    ["bukan objek", [kuota()]],
+    ["terbaca vs status", kuota({ terbaca: false })],
+    ["status tak dikenal", kuota({ status: "dijeda" as never })],
+    ["ambang > plafon", kuota({ ambang: 90, ambangTersimpan: 90 })],
+    ["ambang bukan min(tersimpan, plafon)", kuota({ ambang: 59 })],
+    ["ambang 0", kuota({ ambang: 0, ambangTersimpan: 0 })],
+    ["plafon 101", kuota({ plafon: 101 })],
+    ["persen dua desimal", kuota({ utilisasiPersen: 71.25 })],
+    ["persen > 150", kuota({ utilisasiPersen: 150.1 })],
+    ["persen negatif", kuota({ utilisasiPersen: -0.1 })],
+    ["persen NaN", kuota({ utilisasiPersen: Number.NaN })],
+    ["persen string", kuota({ utilisasiPersen: "71" as never })],
+    ["resetsAt bukan ISO milidetik", kuota({ resetsAt: "2026-12-14" })],
+    ["umur negatif", kuota({ umurBacaanMs: -1 })],
+    ["umur pecahan", kuota({ umurBacaanMs: 1.5 })],
+    ["bacaan setengah (persen ada, reset null)", kuota({ resetsAt: null })],
+    ["terbaca tanpa bacaan", kuota({ utilisasiPersen: null, resetsAt: null, umurBacaanMs: null })],
+    ["probe sisa > maks", kuota({ probeSisaHariIni: 25 })],
+    ["probe maks > 1000", kuota({ probeMaksHarian: 1001, probeSisaHariIni: 5 })],
+    ["probe negatif", kuota({ probeSisaHariIni: -1 })],
+    ["jedaManual bukan boolean", kuota({ jedaManual: 0 as never })],
+  ])("jawabanSah kuota menolak: %s", (_n, x) => {
+    expect(jawabanSah("kuota", x, 4)).toBe(false);
+    expect(serialisasiJawaban("kuota", x, 4)).toBeNull();
+  });
+
+  it("serialisasiJawaban kuota = teks yang divalidasi; toJSON/prototipe tak menyelundupkan teks bebas", () => {
+    expect(serialisasiJawaban("kuota", kuota(), 4)).toBe(j(kuota()));
+    const jahat = { ...kuota(), toJSON: () => ({ ...kuota(), rahasia: "x" }) };
+    expect(serialisasiJawaban("kuota", jahat, 4)).toBeNull();
+  });
+
+  it("GOLDEN v1-v3: jawaban op lama persis byte demi byte (tak berubah sejak v3)", () => {
+    const S =
+      '{"jeda":{"terjeda":false,"sebab":null},"harian":{"maks":20,"sisa":0,"alasan":"BATAS_HARIAN_HABIS"},"slot":[{"slot":"p1","jenis":"pekerja","sesi":null},{"slot":"p2","jenis":"pekerja","sesi":"3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b"},{"slot":"rev","jenis":"reviewer","sesi":null},{"slot":"plan","jenis":"perencana","sesi":null}],"anomaliSlot":true,"waktu":"2026-12-07T01:02:03.004Z"}';
+    const T1 =
+      '{"tugas":[{"task":"T-1","status":"di_antrean_merge","slot":null,"pr":null,"head":null,"diperbarui":"2026-12-07T01:02:03.004Z"}]}';
+    const T2 =
+      '{"tugas":[{"task":"T-1","status":"di_antrean_merge","slot":null,"pr":null,"head":null,"diperbarui":"2026-12-07T01:02:03.004Z","repo":"o/r","putaran":0,"kode":null}]}';
+    for (const v of [1, 2, 3] as const) {
+      expect(serialisasiJawaban("status", status(), v), `status v${v}`).toBe(S);
+      for (const op of ["jeda", "lanjut", "reset_harian", "henti_paksa"] as const)
+        expect(serialisasiJawaban(op, status(), v), `${op} v${v}`).toBe(S);
+    }
+    expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 1)).toBe(T1);
+    expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 2)).toBe(T2);
+    expect(serialisasiJawaban("tugas", { tugas: [tugas()] }, 3)).toBe(T2);
+    expect(serialisasiJawaban("arahan", { permintaan: "P-2", status: "baru" }, 3)).toBe(
+      '{"permintaan":"P-2","status":"baru"}',
+    );
+    expect(
+      serialisasiJawaban(
+        "arahan_daftar",
+        { arahan: [{ id: "P-1", status: "baru", kode: null, dibuat: WAKTU, task: null }] },
+        3,
+      ),
+    ).toBe(
+      '{"arahan":[{"id":"P-1","status":"baru","kode":null,"dibuat":"2026-12-07T01:02:03.004Z","task":null}]}',
+    );
+  });
+
+  it("amplop galat tak berubah: kode lama tetap, kode baru hanya muncul sebagai KodePwa bertipe", () => {
+    expect(uraiPermintaan(j({ v: 3, id: "x", op: "arahan", arg: { teks: "" } }))).toMatchObject({
+      ok: false,
+      v: 3,
+      kode: "ARG_TIDAK_VALID",
+    });
+    expect(uraiPermintaan(j({ v: 5, id: "x", op: "status" }))).toEqual({
+      ok: false,
+      id: "x",
+      kode: "VERSI_TIDAK_DIDUKUNG",
+    });
   });
 });

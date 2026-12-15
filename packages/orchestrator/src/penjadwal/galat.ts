@@ -1,6 +1,10 @@
 /** Alasan tunda tetap penjadwal. Hanya kode ini yang diteruskan ke log/PWA. */
 export const ALASAN_TUNDA = [
   "DIJEDA",
+  /** Kuota mingguan ≥ ambang efektif (sesi baru ditahan; yang berjalan boleh selesai). Bukan jeda manual. */
+  "KUOTA_AMBANG",
+  /** Bacaan kuota tak segar/tak terbaca (gagal-tertutup, tanpa kunci manual). Bukan jeda manual. */
+  "KUOTA_TAK_TERBACA",
   "PSI_CPU_TINGGI",
   "PSI_MEM_TINGGI",
   "PSI_TAK_TERBACA",

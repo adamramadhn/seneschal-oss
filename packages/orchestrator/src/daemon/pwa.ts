@@ -18,6 +18,7 @@ import {
   BATAS_KONTRAK,
   GalatOpPwa,
   type HasilArahanPwa,
+  type KuotaPwa,
   RE_REPO_PWA,
   type StatusPwa,
   type TargetHenti,
@@ -25,6 +26,7 @@ import {
 } from "../pwa/kontrak.js";
 import type { PenyediaPwa } from "../pwa/server.js";
 import { type FaseAlur, MAKS_PUTARAN_ALUR, RE_KODE_STATUS } from "./fase.js";
+import type { RingkasanKuota } from "./gerbang-kuota.js";
 import { GalatStatus, STATUS_PERMINTAAN, type StatusDaemon } from "./status.js";
 
 const RE_TASK = /^T-[1-9][0-9]{0,8}$/;
@@ -47,7 +49,16 @@ export interface SumberArahan {
   daftar(): ArahanPwa[];
 }
 
+/** Sumber op v4 `kuota`/`atur_ambang` (`GerbangKuota`). */
+export interface SumberKuota {
+  readonly plafon: number;
+  ringkasan(): RingkasanKuota;
+  aturAmbang(baru: number, peerUid: number | null): Promise<RingkasanKuota>;
+}
+
 export interface OpsiPenyediaPwa {
+  /** v4: kuota mingguan runtime. Tanpa = op `kuota`/`atur_ambang` → `GAGAL_INTERNAL`. */
+  kuota?: SumberKuota;
   kendali: KendaliJeda;
   harian: PenghitungHarian;
   unit: SumberUnit;
@@ -94,6 +105,26 @@ export class PenyediaPwaDaemon implements PenyediaPwa {
       anomaliSlot: anomali,
       waktu,
     };
+  }
+
+  /** v4: ringkasan kuota + jeda manual (independen: tak pernah diubah kuota). */
+  async kuota(): Promise<KuotaPwa> {
+    if (!this.o.kuota) throw new GalatPenjadwal("KONFIG_TIDAK_VALID", "kuota tak dikonfigurasi");
+    return this.kuotaPwa(this.o.kuota.ringkasan());
+  }
+
+  /** v4: di atas plafon root → `AMBANG_DI_ATAS_PLAFON` (tak ada yang ditulis); selain itu audit di `GerbangKuota`. */
+  async aturAmbang(ambang: number, peer: { uid: number }): Promise<KuotaPwa> {
+    const k = this.o.kuota;
+    if (!k) throw new GalatPenjadwal("KONFIG_TIDAK_VALID", "kuota tak dikonfigurasi");
+    if (!Number.isSafeInteger(ambang) || ambang < 1)
+      throw new GalatPenjadwal("KONFIG_TIDAK_VALID", "ambang tidak valid");
+    if (ambang > k.plafon) throw new GalatOpPwa("AMBANG_DI_ATAS_PLAFON");
+    return this.kuotaPwa(await k.aturAmbang(ambang, peer.uid >= 0 ? peer.uid : null));
+  }
+
+  private kuotaPwa(r: RingkasanKuota): KuotaPwa {
+    return { ...r, jedaManual: this.o.kendali.baca().terjeda };
   }
 
   async tugas(): Promise<{ tugas: TugasPwa[] }> {

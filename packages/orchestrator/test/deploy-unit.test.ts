@@ -304,6 +304,8 @@ describe("tmpfiles.d/seneschal.conf (invarian K6/N2/J4)", () => {
       "d /run/seneschal/egress/p2 2750 seneschal-egress seneschal-agent-p2 -",
       "d /run/seneschal/egress/rev 2750 seneschal-egress seneschal-agent-rev -",
       "d /run/seneschal/egress/plan 2750 seneschal-egress seneschal-agent-plan -",
+      // Bacaan kuota 7 hari: ditulis egress, dibaca daemon lewat grup `seneschal` (setgid: berkas bergrup seneschal).
+      "d /run/seneschal/kuota 2750 seneschal-egress seneschal -",
       "d /var/log/seneschal 0750 root seneschal -",
       "d /var/log/seneschal/sesi 0750 root seneschal 30d",
       "d /var/lib/seneschal 0700 seneschal seneschal -",
@@ -478,7 +480,7 @@ describe("seneschal-egress.service (L6, N4)", () => {
     ["NoNewPrivileges", "yes"],
     ["CapabilityBoundingSet", ""],
     ["ProtectSystem", "strict"],
-    ["ReadWritePaths", "/run/seneschal/egress"],
+    ["ReadWritePaths", "/run/seneschal/egress -/run/seneschal/kuota"],
     ["RestrictAddressFamilies", "AF_UNIX AF_INET AF_INET6"],
     ["LimitCORE", "0"],
     ["LimitNOFILE", "4096"],

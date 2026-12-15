@@ -364,9 +364,19 @@ describe("m5b: pasang.sh", () => {
     // Token OAuth hanya dibaca untuk header; yang dicetak hanya angka utilisasi.
     expect(t).not.toMatch(/print\([^)]*token/);
     // S4: ambang = argumen ke-4 (bawaan 40), divalidasi 0..100 dan dicetak; tak pernah dari env root.
-    expect(skrip).not.toContain("AMBANG_MINGGUAN");
-    expect(t).toContain("ambang=${4:-40}");
-    const val = t.slice(t.indexOf("  ambang=${4:-40}"), t.indexOf('  echo "ambang cadangan'));
+    // Gerbang m6 = cadangan SEKALI untuk pemilik (pemakaian Claude pribadinya), BUKAN ambang runtime daemon:
+    // runtime memakai `SENESCHAL_AMBANG_MINGGUAN_MAKS` (plafon) + ambang di DB, yang ditulis tahap m5 ke
+    // 20-konfig.conf. Maka m6 sengaja TIDAK membaca kunci itu; tahap m5 yang menuliskannya.
+    expect(tahap("m6")).not.toContain("AMBANG_MINGGUAN");
+    expect(tahap("m6")).not.toContain("PROBE_PER_HARI");
+    expect(tahap("m5")).toContain(
+      "AMBANG_MINGGUAN_MAKS PROBE_PER_HARI LEPAS_BILA_AMBANG_DINAIKKAN",
+    );
+    expect(tahap("m6")).not.toContain("LEPAS_BILA");
+    // Ekspansi shell `${4:-40}` disusun dari potongan: literal biasa memicu noTemplateCurlyInString.
+    const ekspansi = ["ambang=$", "{4:-40}"].join("");
+    expect(t).toContain(ekspansi);
+    const val = t.slice(t.indexOf(`  ${ekspansi}`), t.indexOf('  echo "ambang cadangan'));
     for (const [v, ok] of [
       ["", true],
       ["0", true],
@@ -915,6 +925,9 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       ...WAJIB,
       "SESI_PER_HARI=0",
       "PWA_CGROUP=/system.slice/hermes-client.service",
+      "AMBANG_MINGGUAN_MAKS=90",
+      "PROBE_PER_HARI=12",
+      "LEPAS_BILA_AMBANG_DINAIKKAN=1",
     );
     expect(r.out).toBe(
       [
@@ -925,9 +938,17 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
         'Environment="SENESCHAL_AKUN_GITHUB=seneschal-bot"',
         'Environment="SENESCHAL_SESI_PER_HARI=0"',
         'Environment="SENESCHAL_PWA_CGROUP=/system.slice/hermes-client.service"',
+        'Environment="SENESCHAL_AMBANG_MINGGUAN_MAKS=90"',
+        'Environment="SENESCHAL_PROBE_PER_HARI=12"',
+        'Environment="SENESCHAL_LEPAS_BILA_AMBANG_DINAIKKAN=1"',
         "",
       ].join("\n"),
     );
+  });
+  it("instalasi yang ada tanpa kunci kuota: drop-in tak memuatnya (bawaan daemon 80 / 24 berlaku)", () => {
+    const r = sh('urai_konfig_m5 "$@" && isi_konfig_m5 T1 abc', ...WAJIB);
+    expect(r.out).not.toContain("AMBANG_MINGGUAN_MAKS");
+    expect(r.out).not.toContain("PROBE_PER_HARI");
   });
   it("struktur argumen: wajib, kunci tak dikenal/ganda/kosong, bukan KUNCI=NILAI → GAGAL", () => {
     expect(urai(...WAJIB).out).toBe("OK\n");
@@ -961,6 +982,12 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
     ],
     ["CAIRN_MC2", ["0", "1", "2", "01", "true"]],
     ["SESI_PER_HARI", ["0", "20", "10000", "10001", "007", "99999", "-1", "1e3"]],
+    [
+      "AMBANG_MINGGUAN_MAKS",
+      ["1", "80", "100", "101", "0", "08", "-1", "1e2", "80.5", "1000", "99999", "abc", "8 0"],
+    ],
+    ["LEPAS_BILA_AMBANG_DINAIKKAN", ["0", "1", "2", "01", "true", "-1", ""]],
+    ["PROBE_PER_HARI", ["0", "24", "1000", "1001", "024", "-1", "1e3", "2.5", "99999", "x"]],
     ["WORKFLOW_CI", ["ci.yml", "a", ".ci", "a/b", "c".repeat(100), "c".repeat(101)]],
     ["PWA_USER", ["hermes-pwa", "_x", "Hermes", "1abc", "a".repeat(32), "a".repeat(33)]],
     [
@@ -1538,5 +1565,60 @@ describe("m4 ip_bukti: keputusan IPAddressDeny di driver (W1 review #117)", () =
     );
     expect(o).not.toMatch(/^ok - IPAddressDeny (10\.0\.0\.1|172\.16\.0\.1): ditolak eBPF/m);
     expect(o.match(/^ok - IPAddressDeny [0-9][^\n]*ditolak eBPF/gm)?.length).toBe(3);
+  });
+});
+
+describe("m6: pemeriksaan bacaan kuota egress (N10)", () => {
+  it("direktori /run/seneschal/kuota wajib seneschal-egress:seneschal 2750; 7d.json belum ada = info (bukan gagal); ada = pemilik/grup/mode/bentuk tanpa mencetak nilai", () => {
+    const t = tahap("m6");
+    expect(t).toContain('"seneschal-egress seneschal 2750"');
+    expect(t).toContain('"seneschal-egress seneschal 640"');
+    expect(t).toContain('echo "info - kuota: 7d.json belum ada');
+    expect(t).toContain('python3 -I -c "$KUOTA_PY" "$kb"');
+    expect(t).not.toMatch(/cat "\$kb"|echo .*\$\(cat/);
+  });
+  it("KUOTA_PY: sah → 0; bentuk/rentang/tipe/symlink/FIFO salah → 1; tak mencetak apa pun", () => {
+    const py = skrip.slice(
+      skrip.indexOf("KUOTA_PY='") + 10,
+      skrip.indexOf("'\n", skrip.indexOf("KUOTA_PY='")),
+    );
+    const d = dirSementara().akar;
+    const jalan = (isi: unknown) => {
+      const p = join(d, `k${Math.random().toString(16).slice(2)}.json`);
+      writeFileSync(p, typeof isi === "string" ? isi : JSON.stringify(isi));
+      const r = spawnSync("python3", ["-I", "-c", py, p], { encoding: "utf8" });
+      expect(r.stdout + r.stderr).toBe("");
+      return r.status;
+    };
+    const dibaca = 1_797_000_000_000;
+    const sah = {
+      versi: 1,
+      utilisasi: 0.71,
+      resetsAt: dibaca / 1000 + 86400,
+      status: "allowed",
+      dibaca,
+    };
+    expect(jalan(sah)).toBe(0);
+    expect(jalan({ ...sah, status: null, utilisasi: 1e-5 })).toBe(0);
+    for (const x of [
+      "{rusak",
+      [],
+      { ...sah, versi: 2 },
+      { ...sah, tambahan: 1 },
+      { ...sah, utilisasi: 1.6 },
+      { ...sah, utilisasi: "0.5" },
+      { ...sah, utilisasi: true },
+      { ...sah, resetsAt: dibaca / 1000 + 9 * 86400 },
+      { ...sah, resetsAt: dibaca / 1000 - 2 * 86400 },
+      { ...sah, resetsAt: dibaca / 1000 + 0.5 },
+      { ...sah, status: "ALLOWED" },
+      { ...sah, dibaca: 0 },
+    ])
+      expect(jalan(x), JSON.stringify(x)).toBe(1);
+    const p = join(d, "tautan.json");
+    writeFileSync(join(d, "asli.json"), JSON.stringify(sah));
+    symlinkSync(join(d, "asli.json"), p);
+    expect(spawnSync("python3", ["-I", "-c", py, p]).status).toBe(1);
+    expect(spawnSync("python3", ["-I", "-c", py, join(d, "tidak-ada.json")]).status).toBe(1);
   });
 });

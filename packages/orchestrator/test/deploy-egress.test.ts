@@ -1,5 +1,14 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net, { type Server } from "node:net";
@@ -11,6 +20,13 @@ interface Hulu {
   host?: string;
   socketPath?: string;
   ca?: string | Buffer;
+}
+interface BacaanEgress {
+  versi: number;
+  utilisasi: number;
+  resetsAt: number;
+  status: string | null;
+  dibaca: number;
 }
 interface Egress {
   BETA_OAUTH: string;
@@ -25,8 +41,25 @@ interface Egress {
     catat?: (x: unknown) => void;
     bersama?: { byte: number; besar?: number };
     ujiIzinkanPipelining?: boolean;
+    kuota?: { masuk(h: Record<string, unknown>, dibacaMs: number): void };
   }): http.RequestListener;
   aturServer(srv: http.Server, terimaMs?: number): http.Server;
+  bacaKuota7d(h: Record<string, unknown>, dibacaMs: number): BacaanEgress | null;
+  tulisBacaanKuota(
+    path: string,
+    b: BacaanEgress,
+    io?: { closeSync?: (fd: number) => void; writeSync?: (...a: never[]) => number },
+  ): void;
+  PenulisKuota: new (o: {
+    path: string;
+    catat?: (x: unknown) => void;
+    jedaMs?: number;
+    tulis?: (path: string, b: BacaanEgress) => void;
+    jam?: () => number;
+  }) => {
+    masuk(h: Record<string, unknown>, dibacaMs: number): void;
+    kuras(): void;
+  };
   buatServer(h: http.RequestListener, b?: Record<string, number>): http.Server;
   alasanStrukturDitolak(buf: Buffer, wadah: number, dalam: number, nilai?: number): string | null;
   BATAS_BAWAAN: Record<string, number>;
@@ -1260,4 +1293,309 @@ describe("egress: regresi W1 banjir koneksi header setengah jadi (proses anak, h
     // p2 menjawab HTTP (502: hulu tiruan sengaja tak ada), bukan ECONNREFUSED/ECONNRESET.
     expect(typeof h.p2).toBe("number");
   }, 120_000);
+});
+
+describe("egress: bacaan kuota 7 hari (header jawaban hulu → berkas untuk daemon)", () => {
+  const U = "anthropic-ratelimit-unified-7d-utilization";
+  const R = "anthropic-ratelimit-unified-7d-reset";
+  const S = "anthropic-ratelimit-unified-7d-status";
+  const T = 1_796_740_800_000;
+  const RESET = T / 1000 + 3 * 86_400;
+  const sah = { [U]: "0.71", [R]: String(RESET), [S]: "allowed" };
+
+  describe("bacaKuota7d: parsing header", () => {
+    it("sah: pecahan tetap pecahan (bukan persen), reset epoch detik, status enum, dibaca = jam egress", () => {
+      expect(E.bacaKuota7d(sah, T)).toEqual({
+        versi: 1,
+        utilisasi: 0.71,
+        resetsAt: RESET,
+        status: "allowed",
+        dibaca: T,
+      });
+      for (const u of ["0", "1", "0.0", "1.5", "0.123456789", "1.0"])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T)?.utilisasi, u).toBe(Number(u));
+      expect(E.bacaKuota7d({ ...sah, [S]: "allowed_warning" }, T)?.status).toBe("allowed_warning");
+    });
+    it("format nyata: eksponen (1e-05), presisi ganda (0.30000000000000004), 1.0, 1.5; Number() terbatas", () => {
+      for (const [u, v] of [
+        ["1e-05", 1e-5],
+        ["1E-5", 1e-5],
+        ["0.30000000000000004", 0.30000000000000004],
+        ["7.1e-1", 0.71],
+        ["0.5e0", 0.5],
+        ["1.5", 1.5],
+        ["15e-1", 1.5],
+        ["0", 0],
+      ] as const)
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T)?.utilisasi, u).toBe(v);
+      for (const u of [
+        "1e1",
+        "16e-1",
+        "1e400",
+        "1e-",
+        "e5",
+        "1.e5",
+        "+1e-5",
+        "-1e-5",
+        "0x1p-1",
+        "1".repeat(33),
+        "0.".padEnd(40, "1"),
+      ])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T), u).toBeNull();
+    });
+    it("resetsAt wajib dalam [dibaca − 1 hari, dibaca + 8 hari]; di luar itu bacaan tak sah", () => {
+      const d = T / 1000;
+      for (const r of [d - 86_400, d, d + 8 * 86_400])
+        expect(E.bacaKuota7d({ ...sah, [R]: String(r) }, T)?.resetsAt, String(r)).toBe(r);
+      for (const r of [d - 86_401, d + 8 * 86_400 + 1, 4_000_000_000, 1_600_000_000])
+        expect(E.bacaKuota7d({ ...sah, [R]: String(r) }, T), String(r)).toBeNull();
+    });
+    it("header hilang (salah satu dari utilisasi/reset) → null; status hilang saja → tetap sah dengan status null", () => {
+      expect(E.bacaKuota7d({}, T)).toBeNull();
+      expect(E.bacaKuota7d({ [U]: "0.5" }, T)).toBeNull();
+      expect(E.bacaKuota7d({ [R]: String(RESET) }, T)).toBeNull();
+      expect(E.bacaKuota7d({ [U]: "0.5", [R]: String(RESET) }, T)?.status).toBeNull();
+    });
+    it("cacat → null: persen, eksponen, tanda, spasi, daftar, di luar 0..1.5, reset non-bulat/tak waras", () => {
+      for (const u of [
+        "71%",
+        "-0.1",
+        "1.6",
+        "2",
+        "10",
+        ".5",
+        "0.",
+        "0.71, 0.72",
+        " 0.71",
+        "0.71 ",
+        "NaN",
+        "Infinity",
+        "",
+        "0x1",
+      ])
+        expect(E.bacaKuota7d({ ...sah, [U]: u }, T), `utilisasi ${JSON.stringify(u)}`).toBeNull();
+      for (const r of [
+        "abc",
+        "1e9x",
+        "1797000000.5",
+        "123",
+        "-1797000000",
+        "1500000000",
+        "99999999999",
+        "01797000000",
+        "",
+        "1797000000, 1797000001",
+      ])
+        expect(E.bacaKuota7d({ ...sah, [R]: r }, T), `reset ${JSON.stringify(r)}`).toBeNull();
+      // Header bukan string (mis. larik dari klien lain) ditolak; status cacat hanya menjadi null.
+      expect(E.bacaKuota7d({ ...sah, [U]: ["0.5"] }, T)).toBeNull();
+      expect(E.bacaKuota7d({ ...sah, [S]: "Allowed;x" }, T)?.status).toBeNull();
+      expect(E.bacaKuota7d(sah, 0)).toBeNull();
+      expect(E.bacaKuota7d(sah, 1.5)).toBeNull();
+    });
+  });
+
+  describe("PenulisKuota: tulis atomik, tanpa menimpa, tahan gagal", () => {
+    const berkas = () => {
+      const d = join(tmp.akar, `kuota${n++}`);
+      mkdirSync(d);
+      return { d, path: join(d, "7d.json") };
+    };
+    it("tulis atomik: isi persis, mode 0640, tanpa sisa .tmp", () => {
+      const { d, path } = berkas();
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+        versi: 1,
+        utilisasi: 0.71,
+        resetsAt: RESET,
+        status: "allowed",
+        dibaca: T,
+      });
+      expect(statSync(path).mode & 0o7777).toBe(0o640);
+      expect(readdirSync(d)).toEqual(["7d.json"]);
+    });
+    it("atomik sungguhan: tulis lewat berkas sementara + rename (inode target BERGANTI; pembaca lama tak melihat berkas terpotong)", () => {
+      const { d, path } = berkas();
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      const inoAwal = statSync(path).ino;
+      const fdLama = openSync(path, "r"); // pembaca yang sedang membuka berkas lama
+      const awal = readFileSync(path, "utf8");
+      w.masuk({ ...sah, [U]: "0.9" }, T + 1000);
+      expect(statSync(path).ino).not.toBe(inoAwal); // rename, bukan buka-dan-potong (O_TRUNC) pada target
+      const buf = Buffer.alloc(4096);
+      const n = readSync(fdLama, buf, 0, 4096, 0);
+      closeSync(fdLama);
+      expect(buf.subarray(0, n).toString("utf8")).toBe(awal); // berkas lama utuh, tak terpotong
+      expect(JSON.parse(readFileSync(path, "utf8")).utilisasi).toBe(0.9);
+      expect(readdirSync(d)).toEqual(["7d.json"]);
+    });
+    it("berkas sementara dibuat O_EXCL: sementara yang sudah ada tak dipakai/ditimpa, target tak pernah setengah tertulis", () => {
+      const { path } = berkas();
+      // symlink pada target sementara tak bisa dipakai menulis ke tujuan lain: tulis gagal (tak melempar), target utuh
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      const awal = readFileSync(path, "utf8");
+      let dipanggil = 0;
+      const rusak = new E.PenulisKuota({
+        path,
+        jedaMs: 0,
+        tulis: (p) => {
+          dipanggil++;
+          // meniru kegagalan di tengah: target tak disentuh sebelum rename
+          expect(readFileSync(p, "utf8")).toBe(awal);
+          throw new Error("putus");
+        },
+      });
+      rusak.masuk({ ...sah, [U]: "0.9" }, T + 1000);
+      expect(dipanggil).toBe(1);
+      expect(readFileSync(path, "utf8")).toBe(awal);
+    });
+    it("tulisBacaanKuota: berkas sementara dibuang di SETIAP jalur gagal (close/write/rename), pembersihan tak melempar", () => {
+      const galat = (nama: string) => () => {
+        throw new Error(nama);
+      };
+      const { d, path } = berkas();
+      const bacaan = E.bacaKuota7d(sah, T) as BacaanEgress;
+      // close gagal (close kedua pada jalur galat tak boleh mencegah unlink)
+      expect(() => E.tulisBacaanKuota(path, bacaan, { closeSync: galat("close") })).toThrow(
+        "close",
+      );
+      expect(readdirSync(d)).toEqual([]);
+      // write gagal: fd masih terbuka, close pembersihan juga gagal → tetap unlink dan galat asli yang naik
+      expect(() =>
+        E.tulisBacaanKuota(path, bacaan, {
+          writeSync: galat("tulis") as never,
+          closeSync: galat("close2"),
+        }),
+      ).toThrow("tulis");
+      expect(readdirSync(d)).toEqual([]);
+      // rename gagal (target = direktori)
+      mkdirSync(join(d, "7d.json"));
+      expect(() => E.tulisBacaanKuota(path, bacaan)).toThrow();
+      expect(readdirSync(d)).toEqual(["7d.json"]);
+    });
+    it("bacaan tertunda TIDAK dikosongkan oleh jawaban tanpa header sah: yang terakhir yang baik tetap tertulis", async () => {
+      const ditulis: BacaanEgress[] = [];
+      let kini = 1000;
+      const w = new E.PenulisKuota({
+        path: "/x/7d.json",
+        jedaMs: 40,
+        jam: () => kini,
+        tulis: (_p, b) => void ditulis.push(b),
+      });
+      w.masuk({ ...sah, [U]: "0.10" }, T + 1); // tertulis segera
+      kini += 5;
+      w.masuk({ ...sah, [U]: "0.20" }, T + 2); // tertunda
+      kini += 5;
+      w.masuk({}, T + 3); // tanpa header
+      w.masuk({ [U]: "x", [R]: "y" }, T + 4); // cacat
+      await new Promise((r) => setTimeout(r, 120));
+      expect(ditulis.map((b) => b.utilisasi)).toEqual([0.1, 0.2]);
+    });
+    it("jawaban TANPA header sah (hilang atau cacat) tak menimpa bacaan terakhir yang baik", () => {
+      const { path } = berkas();
+      const w = new E.PenulisKuota({ path, jedaMs: 0 });
+      w.masuk(sah, T);
+      const awal = readFileSync(path, "utf8");
+      w.masuk({}, T + 1000);
+      w.masuk({ [U]: "99", [R]: String(RESET) }, T + 2000);
+      w.masuk({ [U]: "0.9" }, T + 3000);
+      expect(readFileSync(path, "utf8")).toBe(awal);
+      w.masuk({ ...sah, [U]: "0.8" }, T + 4000);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+        utilisasi: 0.8,
+        dibaca: T + 4000,
+      });
+    });
+    it("gagal tulis tak melempar; satu baris log tanpa nilai/header", () => {
+      const log: unknown[] = [];
+      const w = new E.PenulisKuota({
+        path: join(tmp.akar, "tidak-ada", "7d.json"),
+        jedaMs: 0,
+        catat: (x) => log.push(x),
+      });
+      expect(() => w.masuk(sah, T)).not.toThrow();
+      expect(log).toEqual([{ kuota_tulis: "gagal", errno: "ENOENT" }]);
+      expect(JSON.stringify(log)).not.toContain("0.71");
+      // tulis yang melempar apa pun (bukan errno) juga ditelan
+      const w2 = new E.PenulisKuota({
+        path: "/x/7d.json",
+        jedaMs: 0,
+        tulis: () => {
+          throw new Error("rahasia-0.71");
+        },
+        catat: (x) => log.push(x),
+      });
+      expect(() => w2.masuk(sah, T)).not.toThrow();
+      expect(JSON.stringify(log)).not.toContain("rahasia");
+    });
+    it("throttle ≤ 1 tulis/jeda dan yang TERBARU menang (bacaan di tengah jeda menggantikan yang tertunda)", async () => {
+      const ditulis: BacaanEgress[] = [];
+      let kini = 1000;
+      const w = new E.PenulisKuota({
+        path: "/x/7d.json",
+        jedaMs: 40,
+        jam: () => kini,
+        tulis: (_p, b) => void ditulis.push(b),
+      });
+      w.masuk({ ...sah, [U]: "0.10" }, T + 1);
+      expect(ditulis.map((b) => b.utilisasi)).toEqual([0.1]); // pertama: segera
+      kini += 5;
+      w.masuk({ ...sah, [U]: "0.20" }, T + 2);
+      kini += 5;
+      w.masuk({ ...sah, [U]: "0.30" }, T + 3);
+      expect(ditulis).toHaveLength(1); // tertahan
+      await new Promise((r) => setTimeout(r, 120));
+      expect(ditulis.map((b) => b.utilisasi)).toEqual([0.1, 0.3]); // hanya yang terbaru, sekali
+    });
+  });
+
+  describe("handler: bacaan dicatat dari jawaban hulu nyata (HTTPS tiruan)", () => {
+    it("jawaban ber-header → bacaan dengan jam egress saat header tiba; jawaban berikut tanpa header tak menimpa; header tetap diteruskan ke sesi", async () => {
+      const d = join(tmp.akar, `kuota${n++}`);
+      mkdirSync(d);
+      const path = join(d, "7d.json");
+      const log: unknown[] = [];
+      const w = new E.PenulisKuota({ path, jedaMs: 0, catat: (x) => log.push(x) });
+      let ke = 0;
+      const sahKini = { ...sah, [R]: String(Math.floor(Date.now() / 1000) + 3 * 86_400) };
+      const h = await hulu((_req, res) => {
+        res.writeHead(200, ke++ === 0 ? { "content-type": "text/event-stream", ...sahKini } : {});
+        res.end("x");
+      });
+      const p = await proxy({ hulu: { socketPath: h.path, ca: CA }, kuota: w });
+      const sebelum = Date.now();
+      const r1 = await minta(p.path, sesi());
+      const sesudah = Date.now();
+      expect(r1.headers[U]).toBe("0.71");
+      const b = JSON.parse(readFileSync(path, "utf8"));
+      expect(b).toMatchObject({ versi: 1, utilisasi: 0.71, status: "allowed" });
+      expect(b.dibaca).toBeGreaterThanOrEqual(sebelum);
+      expect(b.dibaca).toBeLessThanOrEqual(sesudah);
+      const awal = readFileSync(path, "utf8");
+      const r2 = await minta(p.path, sesi());
+      expect(r2.status).toBe(200);
+      expect(readFileSync(path, "utf8")).toBe(awal);
+      expect(JSON.stringify([log, p.log])).not.toContain(TOKEN);
+    });
+    it("penulis yang melempar tak memutus proxy: jawaban tetap 200", async () => {
+      const h = await hulu((_req, res) => {
+        res.writeHead(200, { ...sah, [R]: String(Math.floor(Date.now() / 1000) + 86_400) });
+        res.end("ok");
+      });
+      const p = await proxy({
+        hulu: { socketPath: h.path, ca: CA },
+        kuota: {
+          masuk: () => {
+            throw new Error("gagal");
+          },
+        },
+      });
+      const r = await minta(p.path, sesi());
+      expect(r.status).toBe(200);
+      expect(r.body).toBe("ok");
+    });
+  });
 });

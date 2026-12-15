@@ -16,6 +16,10 @@ export interface TaskSiap {
   masukMs?: number;
 }
 
+export type HasilKuota =
+  | { boleh: true }
+  | { boleh: false; alasan: "KUOTA_AMBANG" | "KUOTA_TAK_TERBACA" };
+
 export interface MasukanPenjadwal {
   jeda: StatusJeda;
   /** Slot kosong per jenis (`TabelSlot.kosong()`), tiap nilai dalam [0, `KAPASITAS`]; `anomali` dari `rekonstruksiSlot`. */
@@ -23,6 +27,11 @@ export interface MasukanPenjadwal {
   anomaliSlot: boolean;
   sumberDaya: HasilGerbang;
   harian: HasilHarian;
+  /**
+   * Gerbang kuota mingguan (`GerbangKuota.gerbangMulai`). Tak ada = tak ada gerbang (hanya jalur tanpa perakitan
+   * produksi); `boleh:false` menunda SEMUA sesi baru dengan `alasan`, TANPA menyentuh batas harian.
+   */
+  kuota?: HasilKuota;
   antrean: readonly TaskSiap[];
   /** Task/permintaan yang sesinya sedang berjalan (U1): tak pernah dimulai lagi (`SEDANG_BERJALAN`). */
   berjalan?: readonly string[];
@@ -103,6 +112,12 @@ function bacaGlobal(m: MasukanPenjadwal): Global {
   const kosong = { pekerja: 0, reviewer: 0, perencana: 0 };
   const jeda = m.jeda;
   if (jeda?.terjeda !== false) return tunda("DIJEDA");
+  // Kuota mingguan sesudah jeda manual (independen) dan sebelum batas harian: tak pernah memakai jatah harian.
+  const kq = m.kuota;
+  if (kq !== undefined && kq?.boleh !== true) {
+    const a = kq?.boleh === false ? (kq as { alasan?: unknown }).alasan : undefined;
+    return tunda(a === "KUOTA_AMBANG" || a === "KUOTA_TAK_TERBACA" ? a : "STATUS_TIDAK_VALID");
+  }
   const g = m.sumberDaya;
   const boleh = g?.boleh;
   if (boleh !== true) {

@@ -827,3 +827,73 @@ describe("keputusan penjadwal: susulan review #73", () => {
     ]);
   });
 });
+
+describe("putuskan: gerbang kuota mingguan (KUOTA_AMBANG / KUOTA_TAK_TERBACA)", () => {
+  const t = (id: string, jenis: JenisSlot): TaskSiap => ({ id, jenis, prioritas: 0, urutan: 1 });
+  const dasar = (o: Partial<MasukanPenjadwal> = {}): MasukanPenjadwal => ({
+    jeda: { terjeda: false },
+    slotKosong: { pekerja: 2, reviewer: 1, perencana: 1 },
+    anomaliSlot: false,
+    sumberDaya: { boleh: true },
+    harian: { boleh: true, sisa: 10 },
+    antrean: [t("T-1", "pekerja"), t("T-2", "reviewer"), t("P-3", "perencana")],
+    maksMulai: 64,
+    ...o,
+  });
+  const ringkas = (m: MasukanPenjadwal) =>
+    putuskan(m).map((k) => (k.aksi === "mulai" ? `+${k.task}` : `-${k.task}:${k.alasan}`));
+
+  it("tanpa `kuota` atau boleh:true → tak ada perubahan perilaku", () => {
+    expect(ringkas(dasar({ maksMulai: 3 }))).toEqual(["+T-2", "+P-3", "+T-1"]);
+    expect(ringkas(dasar({ maksMulai: 3, kuota: { boleh: true } }))).toEqual([
+      "+T-2",
+      "+P-3",
+      "+T-1",
+    ]);
+  });
+
+  it.each(["KUOTA_AMBANG", "KUOTA_TAK_TERBACA"] as const)(
+    "%s menunda SEMUA jenis sesi baru (pekerja, reviewer, perencana)",
+    (alasan) => {
+      expect(ringkas(dasar({ kuota: { boleh: false, alasan } }))).toEqual([
+        `-T-2:${alasan}`,
+        `-P-3:${alasan}`,
+        `-T-1:${alasan}`,
+      ]);
+    },
+  );
+
+  it("jeda manual lebih dulu (DIJEDA); kuota lebih dulu dari gerbang sumber daya dan batas harian", () => {
+    const tahan = { boleh: false, alasan: "KUOTA_AMBANG" } as const;
+    expect(ringkas(dasar({ jeda: { terjeda: true, sebab: "DIJEDA" }, kuota: tahan }))[0]).toBe(
+      "-T-2:DIJEDA",
+    );
+    expect(
+      ringkas(dasar({ kuota: tahan, sumberDaya: { boleh: false, alasan: ["DISK_PENUH"] } }))[0],
+    ).toBe("-T-2:KUOTA_AMBANG");
+    expect(
+      ringkas(dasar({ kuota: tahan, harian: { boleh: false, alasan: "BATAS_HARIAN_HABIS" } }))[0],
+    ).toBe("-T-2:KUOTA_AMBANG");
+  });
+
+  it("bentuk `kuota` rusak (boleh bukan true, alasan tak dikenal) → STATUS_TIDAK_VALID (gagal-tertutup)", () => {
+    for (const kuota of [
+      { boleh: false, alasan: "APA_SAJA" },
+      { boleh: false },
+      { boleh: "ya" },
+      {},
+      null,
+    ])
+      expect(ringkas(dasar({ kuota: kuota as never }))[0], JSON.stringify(kuota)).toBe(
+        "-T-2:STATUS_TIDAK_VALID",
+      );
+  });
+
+  it("kuota yang menahan tidak mengurangi sisa harian (fungsi murni: tak ada `mulai` untuk dicatat)", () => {
+    const m = dasar({
+      kuota: { boleh: false, alasan: "KUOTA_TAK_TERBACA" },
+      harian: { boleh: true, sisa: 1 },
+    });
+    expect(putuskan(m).every((k) => k.aksi === "tunda")).toBe(true);
+  });
+});

@@ -4,8 +4,22 @@
 // Sesi berjalan dalam mode tunnel Claude Code (ANTHROPIC_UNIX_SOCKET + ANTHROPIC_BASE_URL=http://localhost
 // + CLAUDE_CODE_OAUTH_TOKEN=ssh-placeholder): permintaan datang plaintext lewat socket unix per slot,
 // proxy mengganti Authorization dengan token nyata dan meneruskan ke https://api.anthropic.com.
+
+import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  constants as K,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { pipeline } from "node:stream";
@@ -15,6 +29,9 @@ import { bacaBerkas, GalatSesi, SLOT, validasiToken } from "./sesi-lib.mjs";
 export const HULU = Object.freeze({ host: "api.anthropic.com", port: 443 });
 export const BETA_OAUTH = "oauth-2025-04-20";
 const DIR_SOKET = "/run/seneschal/egress";
+/** Berkas bacaan kuota 7 hari untuk daemon (tmpfiles: setgid, `seneschal-egress:seneschal` 2750). */
+export const DIR_KUOTA = "/run/seneschal/kuota";
+export const BERKAS_KUOTA = `${DIR_KUOTA}/7d.json`;
 
 /**
  * Allowlist DIREKAM dari lalu lintas biner ter-pin (2.1.325, argv produksi `bangunArgv` untuk ketiga
@@ -199,6 +216,136 @@ export function alasanBodyDitolak(j) {
   return null;
 }
 
+const H_KUOTA_UTILISASI = "anthropic-ratelimit-unified-7d-utilization";
+const H_KUOTA_RESET = "anthropic-ratelimit-unified-7d-reset";
+const H_KUOTA_STATUS = "anthropic-ratelimit-unified-7d-status";
+/** Angka desimal ketat (mis. `0.71`, `1e-05`): eksponen boleh; tanpa tanda, spasi, hex; ≤ 32 karakter, lalu `Number()`. */
+const RE_UTILISASI = /^[0-9]{1,3}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?$/;
+const UTILISASI_PANJANG_MAKS = 32;
+/** Epoch detik bulat 10-11 digit; rentang terhadap jam baca dicek terpisah. */
+const RE_RESET = /^[1-9][0-9]{9,10}$/;
+const RE_STATUS_KUOTA = /^[a-z][a-z_]{0,31}$/;
+/** Pecahan > 1 bisa muncul saat melebihi jatah; di atas ini = bukan bacaan sah. */
+export const UTILISASI_MAKS = 1.5;
+/** `resetsAt` wajib dalam [dibaca − 1 hari, dibaca + 8 hari] (jendela 7 hari). */
+export const RESET_LEWAT_MAKS_S = 86_400;
+export const RESET_DEPAN_MAKS_S = 8 * 86_400;
+
+/**
+ * Bacaan kuota 7 hari dari header jawaban hulu, atau `null`. WAJIB ada dan sah KEDUANYA: utilisasi (pecahan
+ * 0..1.5) dan reset (epoch detik waras); `status` hanya enum pendek (selain itu `null`). `dibacaMs` = jam EGRESS
+ * saat header jawaban tiba. Header duplikat (node menggabung dengan `, `) tak lolos regex = ditolak.
+ */
+export function bacaKuota7d(headers, dibacaMs) {
+  const u = headers?.[H_KUOTA_UTILISASI];
+  const r = headers?.[H_KUOTA_RESET];
+  if (typeof u !== "string" || typeof r !== "string") return null;
+  if (u.length > UTILISASI_PANJANG_MAKS || !RE_UTILISASI.test(u) || !RE_RESET.test(r)) return null;
+  // Format nyata bisa `1e-05` atau `0.30000000000000004`: `Number()` atas string berbatas panjang + regex numerik.
+  const utilisasi = Number(u);
+  const resetsAt = Number(r);
+  if (!Number.isFinite(utilisasi) || !(utilisasi >= 0 && utilisasi <= UTILISASI_MAKS)) return null;
+  if (!Number.isSafeInteger(dibacaMs) || dibacaMs <= 0) return null;
+  if (
+    !Number.isSafeInteger(resetsAt) ||
+    resetsAt < dibacaMs / 1000 - RESET_LEWAT_MAKS_S ||
+    resetsAt > dibacaMs / 1000 + RESET_DEPAN_MAKS_S
+  )
+    return null;
+  const s = headers[H_KUOTA_STATUS];
+  return {
+    versi: 1,
+    utilisasi,
+    resetsAt,
+    status: typeof s === "string" && RE_STATUS_KUOTA.test(s) ? s : null,
+    dibaca: dibacaMs,
+  };
+}
+
+/**
+ * Tulis atomik berkas bacaan: sementara di direktori yang sama (`O_EXCL|O_NOFOLLOW`, 0640) → fsync → rename.
+ * Grup berkas = grup direktori (setgid, tmpfiles), jadi daemon (grup `seneschal`) bisa membacanya.
+ */
+export function tulisBacaanKuota(path, bacaan, io = {}) {
+  const tutup = io.closeSync ?? closeSync;
+  const tulis = io.writeSync ?? writeSync;
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  const nama = path.slice(path.lastIndexOf("/") + 1);
+  const tmp = `${dir}/.${nama}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  let fd = -1;
+  try {
+    fd = openSync(tmp, K.O_WRONLY | K.O_CREAT | K.O_EXCL | K.O_NOFOLLOW, 0o640);
+    fchmodSync(fd, 0o640);
+    const b = Buffer.from(`${JSON.stringify(bacaan)}\n`);
+    for (let n = 0; n < b.length; ) n += tulis(fd, b, n);
+    fsyncSync(fd);
+    const f = fd;
+    fd = -1; // sudah dilepas ke closeSync: jangan ditutup dua kali di jalur galat
+    tutup(f);
+    renameSync(tmp, path);
+  } catch (e) {
+    // Pembersihan best effort di SETIAP jalur gagal (tulis/close/rename): tak pernah melempar, sementara dibuang.
+    if (fd >= 0) {
+      try {
+        tutup(fd);
+      } catch {}
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
+}
+
+/**
+ * Penulis bacaan kuota. Jawaban TANPA header sah tak menyentuh berkas (bacaan terakhir yang baik hanya menua).
+ * Tulis ≤ 1 per `jedaMs` (bawaan 1 dtk); bacaan yang datang di tengah jeda MENGGANTIKAN yang tertunda, jadi yang
+ * terbaru selalu menang. Gagal tulis tak pernah mengganggu proxy: satu baris log tanpa nilai/header.
+ */
+export class PenulisKuota {
+  constructor(o) {
+    this.path = o.path ?? BERKAS_KUOTA;
+    this.catat = o.catat ?? (() => {});
+    this.jedaMs = o.jedaMs ?? 1000;
+    this.tulis = o.tulis ?? tulisBacaanKuota;
+    this.jam = o.jam ?? Date.now;
+    this.terakhir = 0;
+    this.tertunda = null;
+    this.pewaktu = null;
+  }
+
+  /** Dipanggil handler untuk tiap jawaban hulu; tak pernah melempar. */
+  masuk(headers, dibacaMs) {
+    try {
+      const b = bacaKuota7d(headers, dibacaMs);
+      if (b === null) return;
+      this.tertunda = b;
+      const sisa = this.terakhir + this.jedaMs - this.jam();
+      if (sisa <= 0) return this.kuras();
+      if (this.pewaktu === null) {
+        this.pewaktu = setTimeout(() => this.kuras(), sisa);
+        this.pewaktu.unref?.();
+      }
+    } catch {
+      this.catat({ kuota_tulis: "gagal" });
+    }
+  }
+
+  kuras() {
+    if (this.pewaktu !== null) clearTimeout(this.pewaktu);
+    this.pewaktu = null;
+    const b = this.tertunda;
+    this.tertunda = null;
+    if (b === null) return;
+    this.terakhir = this.jam();
+    try {
+      this.tulis(this.path, b);
+    } catch (e) {
+      this.catat({ kuota_tulis: "gagal", errno: e?.code ?? null });
+    }
+  }
+}
+
 /** Header untuk hulu: salinan aman header klien + Host/Authorization/anthropic-beta milik proxy. */
 export function headerHulu(masuk, token, host = HULU.host) {
   const h = {};
@@ -269,7 +416,7 @@ function galatJson(res, status, pesan) {
 }
 
 /**
- * Handler HTTP untuk satu slot. `o` = {token, slot, hulu?: {host, port?, socketPath?, ca?}, batas?, catat?}.
+ * Handler HTTP untuk satu slot. `o` = {token, slot, hulu?: {host, port?, socketPath?, ca?}, batas?, catat?, kuota?: PenulisKuota}.
  * Body di-buffer (≤ batas) dan divalidasi sebelum apa pun dikirim ke hulu. Pesan galat ke sesi tetap dan
  * tanpa detail (tak pernah memuat token atau header). Klien putus → permintaan hulu dibatalkan.
  */
@@ -462,6 +609,11 @@ export function buatHandler(o) {
         galatJson(res, 502, "hulu tidak terjangkau");
       });
       keluar.on("response", (jawab) => {
+        // Jam egress saat header tiba (sumber tepercaya bacaan kuota); gagal tulis tak mengganggu proxy.
+        const dibaca = Date.now();
+        try {
+          o.kuota?.masuk(jawab.headers, dibaca);
+        } catch {}
         const hj = {};
         for (const [k, v] of Object.entries(jawab.headers)) {
           // Lapis kedua: tak ada header jawaban yang memuat token nyata, apa pun namanya.
@@ -564,7 +716,7 @@ async function utama() {
     const token = validasiToken(bacaBerkas(`${dirKred}/claude-oauth`, 4096, "TOKEN_TIDAK_VALID"));
     const catat = (x) =>
       process.stdout.write(`${JSON.stringify({ waktu: new Date().toISOString(), ...x })}\n`);
-    await mulai({ token, catat });
+    await mulai({ token, catat, kuota: new PenulisKuota({ catat }) });
   } catch (e) {
     const kode = e instanceof GalatSesi ? e.kode : "GALAT_INTERNAL";
     process.stderr.write(`${JSON.stringify({ egress: kode, errno: e?.code ?? null })}\n`);
