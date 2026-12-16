@@ -170,6 +170,8 @@ async function dunia(
     ruang?: (asli: KonfigSiklus["ruang"]) => KonfigSiklus["ruang"];
     /** Gerbang kuota mingguan (produksi: `GerbangKuota`); tanpa = tanpa gerbang. */
     kuota?: KuotaSiklus;
+    /** Hook akhir pohon sesi (produksi: `akhiriPohonSetelahSesi`). */
+    akhiriPohon?: KonfigSiklus["akhiriPohon"];
   } = {},
 ) {
   const akar = dirBaru();
@@ -269,6 +271,7 @@ async function dunia(
       : ruangLokal(join(akar, "spool"), k),
     ...(o.peluncurSlot && { peluncurSlot: o.peluncurSlot }),
     ...(o.kuota && { kuota: o.kuota }),
+    ...(o.akhiriPohon && { akhiriPohon: o.akhiriPohon }),
     sesi: {
       pekerja: {
         ...dasar,
@@ -556,6 +559,44 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
       }),
     );
     expect(d.alarm).toEqual([]);
+  });
+
+  it("akhir pohon: hook dipanggil SESUDAH alur sesi selesai (PR terbuat), selagi sesi masih berjalan; setiap sesi satu kali", async () => {
+    const panggil: { slot: Slot; sesi: string; berjalan: boolean; selesai: boolean }[] = [];
+    let d: Apa;
+    d = await dunia({
+      akhiriPohon: async (slot, sesi) => {
+        panggil.push({
+          slot,
+          sesi,
+          berjalan: d.s.berjalan().some((b: Apa) => b.sesi === sesi),
+          selesai: d.status.sesiDenganId(sesi)?.selesaiMs != null,
+        });
+      },
+    });
+    const task = await d.siapTask();
+    await d.putar();
+    expect(d.status.alur(task)).toMatchObject({ fase: "ci", pr: 7 });
+    const pekerja = d.status.sesiTask(task).find((x: Apa) => x.jenis === "pekerja") as Apa;
+    const hook = panggil.filter((x) => x.sesi === pekerja.sesi);
+    expect(hook).toEqual([
+      { slot: pekerja.slot, sesi: pekerja.sesi, berjalan: true, selesai: true },
+    ]);
+    // Perencana juga diakhiri (satu kali per sesi); tak ada sesi ganda.
+    expect(new Set(panggil.map((x) => x.sesi)).size).toBe(panggil.length);
+    expect(d.s.berjalan()).toEqual([]);
+  });
+
+  it("akhir pohon yang melempar/menggantung-gagal tak merusak alur: PR tetap terbuat dan slot dilepas", async () => {
+    const d = await dunia({
+      akhiriPohon: async () => {
+        throw new Error("start gagal");
+      },
+    });
+    const task = await d.siapTask();
+    await d.putar();
+    expect(d.status.alur(task)).toMatchObject({ fase: "ci", pr: 7 });
+    expect(d.s.berjalan()).toEqual([]);
   });
 
   it("#90 S1: alur `antre` tersangkut dicocokkan dengan item antrean Cairn (merged/halted)", async () => {

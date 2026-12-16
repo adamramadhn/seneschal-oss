@@ -122,6 +122,14 @@ export interface KonfigSiklus {
   jam?: () => number;
   /** Sesudah tiap sesi (mis. `ServerJembatan.cabutKapabilitas`, J2). */
   setelahSesi?: (slot: Slot, sesi: string) => void;
+  /**
+   * Akhiri pohon sesi sesudah SELURUH alur sesi selesai (bundle/stream/status sudah diambil). Dipanggil selagi
+   * sesi masih terdaftar berjalan (slot/task tak dipakai ulang di tengah akhir); tak boleh melempar, dan
+   * galatnya diabaikan (sisa disapu rekonsiliasi pohon sesi).
+   */
+  akhiriPohon?: (slot: Slot, sesi: string) => Promise<void>;
+  /** Slot yang dipegang pekerjaan di luar siklus (mis. akhir pohon dari sapuan): dianggap terisi oleh penjadwal. */
+  slotDipegang?: () => ReadonlySet<Slot>;
   catat?: (k: Record<string, unknown>) => void;
 }
 
@@ -516,6 +524,14 @@ export class SiklusDaemon {
         anomaliSlot = true;
       }
     }
+    for (const slot of this.k.slotDipegang?.() ?? []) {
+      if (tabel.pemegang(slot) !== undefined) continue;
+      try {
+        tabel.alokasi(slot, `dipegang-${slot}`);
+      } catch {
+        anomaliSlot = true;
+      }
+    }
     let sumberDaya: HasilGerbang;
     try {
       sumberDaya = await this.k.sumberDaya();
@@ -652,14 +668,17 @@ export class SiklusDaemon {
           kode: (e as { kode?: unknown })?.kode ?? "GALAT",
         }),
       )
-      .finally(() => {
-        this.jalan.delete(kunci);
+      .finally(async () => {
         try {
           ruang.selesai?.();
         } catch {}
         try {
           this.k.setelahSesi?.(slot, sesi);
         } catch {}
+        try {
+          await this.k.akhiriPohon?.(slot, sesi);
+        } catch {}
+        this.jalan.delete(kunci);
       });
     this.jalan.set(kunci, { slot, sesi, jenis, janji, batal });
     this.catat({ kejadian: "sesi_mulai", kunci, slot, jenis });

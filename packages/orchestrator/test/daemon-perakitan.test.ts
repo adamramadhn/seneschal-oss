@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -883,6 +886,104 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     }
   });
 
+  it("sapuan pohon lewat perakitan: unit aktif, sesi berjalan, slot yang dipegang sesi bersiap, dan plan saat probe berjalan TIDAK disentuh; sisanya diakhiri", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    const idBaru = () => randomUUID();
+    const tua = new Date(Date.now() - 48 * 3_600_000);
+    const pohon = (slot: string) => {
+      const id = idBaru();
+      mkdirSync(join(l.spool, "sesi", id, "masuk"), { recursive: true });
+      mkdirSync(join(l.spool, "akar", slot, id), { recursive: true });
+      utimesSync(join(l.spool, "sesi", id), tua, tua);
+      return id;
+    };
+    const dgnUnit = pohon("p1");
+    const berjalan = pohon("rev");
+    const slotBersiap = pohon("rev"); // sesi lain di slot yang dipegang `berjalan`
+    const diPlan = pohon("plan");
+    const bebas = pohon("p2");
+    const start: string[] = [];
+    let lepasProbe: () => void = () => {};
+    const probeTahan = new Promise<void>((r) => {
+      lepasProbe = r;
+    });
+    let probeMulai = false;
+    const kosongkanSetelahStart = (a: readonly string[]) => {
+      const unit = a.at(-1) as string;
+      const id = /@(.+)\.service$/.exec(unit)?.[1] as string;
+      start.push(unit);
+      rmSync(join(l.spool, "sesi", id), { recursive: true, force: true });
+    };
+    try {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const r = await perakitanProduksi({
+        ...l,
+        intervalSapuPohonMs: 1000,
+        systemctlPohon: async (a) => {
+          if (a[0] === "list-units")
+            return {
+              kode: 0,
+              stdout: `seneschal-sesi-p1@${dgnUnit}.service loaded active running x\n`,
+            };
+          if (a.includes("start")) {
+            kosongkanSetelahStart(a);
+            return { kode: 0, stdout: "" };
+          }
+          return { kode: 3, stdout: "inactive\n" };
+        },
+        bacaKuota: () => ({
+          utilisasi: 0.1,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca: Date.now() - 3_600_000,
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        peluncurProbe: {
+          jalankan: async () => {
+            probeMulai = true;
+            await probeTahan;
+            return { jenis: "keluar", kode: 0, sinyal: null };
+          },
+        },
+        timpa: { unit: { daftarUnitAktif: async () => [] }, kirimCairn: (async () => []) as Apa },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      // Sesi berjalan di slot rev (terdaftar di siklus, belum punya unit).
+      (r.siklus as Apa).jalan.set("T-9", {
+        slot: "rev",
+        sesi: berjalan,
+        jenis: "reviewer",
+        janji: Promise.resolve(),
+        batal: new AbortController(),
+      });
+      new PenghitungHarian(status, 7).reset();
+      new KendaliJeda(status).lanjut();
+      // Probe berjalan (diblok): slot plan dipegang.
+      const gerbang = (r.siklus as Apa).k.kuota.gerbangMulai() as Promise<unknown>;
+      await vi.waitFor(() => expect(probeMulai).toBe(true), { timeout: 5000 });
+      const henti = await (r.mulaiServer as () => Promise<() => Promise<void>>)();
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(start.length).toBeGreaterThan(0), { timeout: 5000 });
+      expect(start).toEqual([`seneschal-sesi-p2@${bebas}.service`]);
+      for (const id of [dgnUnit, berjalan, slotBersiap, diPlan])
+        expect(existsSync(join(l.spool, "sesi", id))).toBe(true);
+      await henti();
+      lepasProbe();
+      await gerbang;
+    } finally {
+      lepasProbe();
+      vi.useRealTimers();
+      st.tutup();
+    }
+  });
+
   it("user seneschal-egress wajib ada di passwd (penulis bacaan kuota): tanpa itu PERAKITAN_TIDAK_LENGKAP", async () => {
     const l = lingkungan(["passwd/egress"]);
     const status = dirSementara();
@@ -1105,6 +1206,81 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       (r.siklus as Apa).k.setelahSesi("p1", UUID);
       expect(j?.registri.berlakuId(kap?.id as string)).toBe(false);
       expect(existsSync(kap?.path as string)).toBe(false);
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("pohon sesi: peluncur disuntik tanpa systemctlPohon → hook akhir pohon tak dipasang (tes tak menyentuh systemctl host)", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      expect((r.siklus as Apa).k.akhiriPohon).toBeUndefined();
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("pohon sesi: hook produksi mengakhiri pohon sesi SELESAI lewat masuk/akhir + start; sesi belum selesai tak disentuh", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    const sesiLain = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+    const argv: string[][] = [];
+    const log: Record<string, unknown>[] = [];
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        systemctlPohon: async (a) => {
+          argv.push([...a]);
+          if (a.includes("start"))
+            rmSync(join(l.spool, "sesi", UUID), { recursive: true, force: true });
+          return {
+            kode: a[0] === "is-active" ? 3 : 0,
+            stdout: a[0] === "is-active" ? "inactive\n" : "",
+          };
+        },
+      })(k, kred, { env: ENV, catat: (x) => void log.push(x) })(st);
+      for (const id of [UUID, sesiLain]) {
+        mkdirSync(join(l.spool, "sesi", id, "masuk"), { recursive: true });
+        mkdirSync(join(l.spool, "akar", "p1", id), { recursive: true }); // pernah dikunci pra
+        st.mulaiSesi({ sesi: id, task: "T-5", jenis: "pekerja", slot: "p1", putaran: 0 });
+      }
+      st.selesaiSesi(UUID, "SELESAI");
+      await (r.siklus as Apa).k.akhiriPohon("p1", UUID);
+      await (r.siklus as Apa).k.akhiriPohon("p1", sesiLain); // belum selesai menurut status
+      const start = argv.filter((a) => a.includes("start"));
+      expect(start).toEqual([
+        ["--no-ask-password", "start", "--", `seneschal-sesi-p1@${UUID}.service`],
+      ]);
+      expect(existsSync(join(l.spool, "sesi", UUID))).toBe(false);
+      expect(existsSync(join(l.spool, "sesi", sesiLain, "masuk"))).toBe(true);
+      expect(log).toContainEqual(
+        expect.objectContaining({
+          kejadian: "pohon_sesi_diakhiri",
+          sumber: "setelah_sesi",
+          sesi: UUID,
+          hasil: "diakhiri",
+        }),
+      );
     } finally {
       st.tutup();
     }

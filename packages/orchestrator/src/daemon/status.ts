@@ -752,6 +752,13 @@ export class StatusDaemon implements SumberHarapan, CatatanDaemon {
     ).map((b) => this.sesiDari(b));
   }
 
+  /** Satu sesi menurut id (`null` = tak tercatat; mis. sesi probe atau sisa sebelum status dibuat). */
+  sesiDenganId(sesi: string): SesiTercatat | null {
+    if (!RE_SESI.test(sesi)) throw tidakValid();
+    const b = this.db.prepare("SELECT * FROM sesi WHERE sesi = ?").get(sesi) as Baris | undefined;
+    return b ? this.sesiDari(b) : null;
+  }
+
   /** Z14: SEMUA sesi pekerja task itu (semua putaran perbaikan): reviewer wajib bukan salah satunya. */
   sesiPenulis(t: string): string[] {
     return this.sesiTask(task(t))

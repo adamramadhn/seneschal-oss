@@ -30,19 +30,26 @@ import {
   PLAFON_KUOTA_BAWAAN,
 } from "../penjadwal/kuota.js";
 import {
+  akhiriPohonSesi,
   buatPeluncurSystemd,
   daftarkanPeluncurSystemd,
   JALUR_SPOOL_BAWAAN,
+  slotSedangDipegang,
 } from "../penjadwal/peluncur-systemd.js";
 import { PenghitungProbe, PROBE_PER_HARI_BAWAAN } from "../penjadwal/probe.js";
 import { type PenghentiSesi, parseNamaUnit, SLOT, type Slot } from "../penjadwal/slot.js";
 import { gerbangSumberDaya, sumberSumberDayaLokal } from "../penjadwal/sumberdaya.js";
-import { PenghentiSesiSystemd, SumberUnitSystemd } from "../penjadwal/systemd.js";
+import {
+  type PelaksanaSystemctl,
+  PenghentiSesiSystemd,
+  SumberUnitSystemd,
+} from "../penjadwal/systemd.js";
 import { ServerPwa } from "../pwa/server.js";
 import type { SlotSandbox } from "../reviewer/sandbox.js";
 import { GerbangKuota } from "./gerbang-kuota.js";
 import { JALUR_JEMBATAN_BAWAAN, JembatanSlot } from "./jembatan.js";
 import { envGhDaemon, GalatDaemon, type SiapkanPerakitan } from "./masuk.js";
+import { akhiriPohonSetelahSesi, INTERVAL_SAPU_POHON_MS, sapuPohonSesi } from "./pohon.js";
 import { pelaksanaProbe } from "./probe.js";
 import { alarmJournal, PenyediaPwaDaemon, sumberArahanDaemon, sumberTugasDaemon } from "./pwa.js";
 import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } from "./siklus.js";
@@ -122,6 +129,14 @@ export interface OpsiPerakitan {
   peluncurSlot?: (slot: Slot) => Peluncur;
   /** Tes: pabrik peluncur produksi (mis. `buatPeluncurSystemd` dengan `systemctl` palsu). */
   pabrikPeluncur?: PabrikPeluncur;
+  /**
+   * Tes: `systemctl` pengganti untuk mengakhiri/menyapu pohon sesi (`masuk/akhir` + start). Tanpa ini, pohon
+   * HANYA diakhiri/disapu bila peluncur produksi dipakai (tanpa `peluncurSlot`/`pabrikPeluncur` suntikan),
+   * agar tes yang menyuntikkan peluncur tak menyentuh `systemctl` host.
+   */
+  systemctlPohon?: PelaksanaSystemctl;
+  /** Tes: interval sapuan pohon sesi (bawaan `INTERVAL_SAPU_POHON_MS`). */
+  intervalSapuPohonMs?: number;
   /** Tes: penimpa konfigurasi siklus akhir (mis. sumber unit, Cairn palsu). */
   timpa?: Partial<KonfigSiklus>;
   /** Berkas bacaan kuota egress (bawaan `/run/seneschal/kuota/7d.json`). */
@@ -503,13 +518,15 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const unitGerbang = o.timpa?.unit ?? unit;
       // Id sesi probe (acak, dibuat di sini): sesi probe boleh dihentikan tetapi tak dihitung di audit `henti_plafon`.
       const idProbe = new Set<string>();
+      // Id sesi yang pohonnya sedang diakhiri (unit `masuk/akhir`): bukan sesi kerja, tak dihitung di audit plafon.
+      const idAkhir = new Set<string>();
       const jumlahBerjalan = async () => {
         const id = new Set((siklus?.berjalan() ?? []).map((p) => p.sesi));
         try {
           for (const n of await unitGerbang.daftarUnitAktif()) {
             const u = parseNamaUnit(n);
             // Probe bukan sesi kerja: tak dihitung (jalur plafon tak menulis audit `jumlah: 0` selama probe).
-            if (u && !idProbe.has(u.id)) id.add(u.id);
+            if (u && !idProbe.has(u.id) && !idAkhir.has(u.id)) id.add(u.id);
           }
         } catch {
           // Daftar unit gagal dibaca (mis. sesudah restart: `berjalan()` kosong, sesi nyata hanya ada sebagai
@@ -534,19 +551,33 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           kena.map((u) => penghenti.hentikan(u.slot, u.id, true)),
         );
         // Probe tetap dihentikan di atas, tetapi tak masuk hitungan audit (bukan sesi kerja).
-        const dihitung = hasil.filter((_, i) => !idProbe.has((kena[i] as { id: string }).id));
+        const dihitung = hasil.filter((_, i) => {
+          const id = (kena[i] as { id: string }).id;
+          return !idProbe.has(id) && !idAkhir.has(id);
+        });
         const gagal = dihitung.filter((h) => h.status === "rejected").length;
         return { dihentikan: Math.max(dibatalkan, dihitung.length - gagal), gagal };
       };
       // Slot `plan` bebas untuk probe: tak ada perencana berjalan (proses ini) dan tak ada unit di slot itu.
       const slotProbeBebas = async () => {
         if ((siklus?.berjalan() ?? []).some((p) => p.slot === "plan")) return false;
+        if (slotSedangDipegang().has("plan")) return false; // akhir pohon sedang memegang slot plan
         try {
           return !(await unitGerbang.daftarUnitAktif()).some(
             (n) => parseNamaUnit(n)?.slot === "plan",
           );
         } catch {
           return false;
+        }
+      };
+      // Probe berjalan di slot `plan` tanpa terdaftar di siklus: sapuan pohon melewati slot itu selama probe.
+      let probeBerjalan = false;
+      const probeDicatat = (f: () => Promise<void>) => async () => {
+        probeBerjalan = true;
+        try {
+          await f();
+        } finally {
+          probeBerjalan = false;
         }
       };
       const gerbangKuota = new GerbangKuota({
@@ -557,21 +588,45 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         slotProbeBebas,
         status,
         anggaran: new PenghitungProbe(k.statusDir, kp.probePerHari),
-        probe: pelaksanaProbe({
-          peluncur: peluncurProbe,
-          dirLog,
-          cwd: cwdNetral,
-          idSesi: () => {
-            const id = randomUUID();
-            idProbe.add(id);
-            return id;
-          },
-          catat,
-        }),
+        probe: probeDicatat(
+          pelaksanaProbe({
+            peluncur: peluncurProbe,
+            dirLog,
+            cwd: cwdNetral,
+            idSesi: () => {
+              const id = randomUUID();
+              idProbe.add(id);
+              return id;
+            },
+            catat,
+          }),
+        ),
         jumlahBerjalan,
         hentikanSemua,
         catat,
       });
+      // Pohon sesi (`sesi/<id>`) diakhiri sesudah sesi selesai dan disapu berkala (`pohon.ts`).
+      const pohonAktif =
+        o.systemctlPohon !== undefined ||
+        (o.peluncurSlot === undefined && o.pabrikPeluncur === undefined);
+      const konfigPohon = {
+        spool,
+        status,
+        akhiri: async (slot: Slot, sesi: string) => {
+          idAkhir.add(sesi);
+          try {
+            return await akhiriPohonSesi({
+              slot,
+              sesi,
+              spool,
+              ...(o.systemctlPohon && { systemctl: o.systemctlPohon, pollMs: 10 }),
+            });
+          } finally {
+            idAkhir.delete(sesi);
+          }
+        },
+        catat,
+      };
       const konfig: KonfigSiklus = {
         repo: k.repo,
         project: k.project,
@@ -603,6 +658,11 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         kuota: gerbangKuota,
         idSesi: () => randomUUID(),
         setelahSesi: (slot, sesi) => jembatan.cabut(slot, sesi),
+        // Slot yang dipegang akhir pohon dilihat penjadwal sebagai terisi (tak memakai jatah harian untuk SLOT_AKTIF).
+        slotDipegang: slotSedangDipegang,
+        ...(pohonAktif && {
+          akhiriPohon: (slot, sesi) => akhiriPohonSetelahSesi(konfigPohon, slot, sesi),
+        }),
         catat,
         ...o.timpa,
       };
@@ -664,8 +724,35 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
               });
           }, PANTAU_KUOTA_MS);
           pemantau.unref();
+          // Sapuan pohon sesi yang tak diakhiri alur biasa (daemon crash, akhir gagal): sekali saat start
+          // (latar, tak menahan start) lalu berkala. Galat tak pernah menjatuhkan daemon.
+          let sapuJalan = false;
+          const gagalSampai = new Map<string, { n: number; sampaiMs: number }>();
+          const sapuPohon = () => {
+            if (!pohonAktif || sapuJalan) return;
+            sapuJalan = true;
+            sapuPohonSesi({
+              ...konfigPohon,
+              gagalSampai,
+              hidup: () => new Set(s.berjalan().map((b) => b.sesi)),
+              slotHidup: () =>
+                new Set<string>([
+                  ...s.berjalan().map((b) => b.slot),
+                  ...(probeBerjalan ? ["plan"] : []),
+                ]),
+              unitAktif: () => new SumberUnitSystemd(o.systemctlPohon).daftarUnitAktif(),
+            })
+              .catch(() => catat({ kejadian: "pohon_sesi_sapuan_galat" }))
+              .finally(() => {
+                sapuJalan = false;
+              });
+          };
+          const penyapu = setInterval(sapuPohon, o.intervalSapuPohonMs ?? INTERVAL_SAPU_POHON_MS);
+          penyapu.unref();
+          sapuPohon();
           return async () => {
             clearInterval(pemantau);
+            clearInterval(penyapu);
             await Promise.allSettled([pwa?.henti(), hentiJembatan()]);
           };
         },
