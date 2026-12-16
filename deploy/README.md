@@ -1182,7 +1182,7 @@ tanpa salinan/sumber: pakai blok "Tahap 5 (ulang; token sudah terpasang)" di baw
   Workflows/Administration**. **Tanpa Checks**: izin Checks tidak tersedia untuk fine-grained PAT (hanya
   GitHub App; `check-runs` → 403 `Resource not accessible by personal access token`), jadi gerbang CI memakai
   Actions API (§10.3 S14). Dicek tanpa operasi tulis (`gh api` dengan `GH_TOKEN` env sementara) untuk
-  **kedua** repo: repo, `commits/HEAD` (Contents), `pulls` (Pull requests), `actions/runs?head_sha=<SHA>`
+  **kedua** repo (publik, jadi 200 hanya membuktikan token VALID, bukan hak tulisnya; Contents RW/Pull requests RW/Actions read per repo `-oss` ditegaskan pemilik di pengaturan token): repo, `commits/HEAD` (Contents), `pulls` (Pull requests), `actions/runs?head_sha=<SHA>`
   (Actions), status `commits/HEAD` (Commit statuses) → 200; repo privat lain → 404 (repo lama pra-migrasi tak dipersyaratkan 404: dicabut belakangan, setelah pemasangan ini). Repo itu dibaca dari env **`SENESCHAL_CEK_REPO_LAIN`** (`owner/nama`,
   `^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`), nilainya `__REPO_LAIN__` dari pemilik: repo privat sungguhan yang tak boleh
   terjangkau token. Tak ada nilai bawaan (repo karangan selalu 404 sehingga cek jadi hampa); env kosong atau salah

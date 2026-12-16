@@ -438,7 +438,9 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
     expect(d.log.filter((x) => x.kejadian === "alur_repo_lain_dilewati")).toEqual([
       expect.objectContaining({ task: "T-99", repo: "adamramadhn/lain-oss" }),
     ]);
-    expect(d.alarm).toEqual([]);
+    // Satu alarm sekali per task (bukan tiap siklus), supaya pemilik tahu baris lama tak diproses.
+    expect(d.alarm).toHaveLength(1);
+    expect(d.alarm[0]).toMatchObject({ task: "T-99", kode: "ALUR_REPO_LAIN" });
     expect(d.status.alur(task)?.fase).not.toBe("pekerja"); // alur repo sendiri tetap berjalan
   });
 

@@ -100,9 +100,12 @@ t4() {
   echo "claude $VERSI sha256 $h"
 }
 
-# Semua cek token GitHub (baca saja) memakai berkas $1: dua repo × Contents/PR/Actions/Checks/status, dan
+# Semua cek token GitHub (baca saja) memakai berkas $1: dua repo -oss × Contents/PR/Actions/status, dan
 # repo privat lain (env SENESCHAL_CEK_REPO_LAIN, owner/nama; divalidasi cek_repo_lain di fungsi.sh) harus
 # 404 (token tak lebih luas dari K5).
+# CATATAN: kedua repo -oss PUBLIK, jadi token sah apa pun mendapat 200 di sana. 200 hanya membuktikan token
+# VALID dan GitHub terjangkau, BUKAN bahwa token berhak menulis (Contents/PR/Actions per repo -oss): izin
+# tulis dan cakupan repo ditegaskan pemilik di pengaturan token. Pembatasan cakupan dibuktikan oleh cek 404.
 cek_izin_github() {
   cek_repo_lain
   for r in seneschal-oss hermes-client-oss; do

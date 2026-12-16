@@ -209,6 +209,13 @@ case "$*" in *${LAIN}*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac`,
     expect(baris.at(-1)).toContain(`repos/${LAIN}`);
     expect(baris.filter((b) => b.includes(LAIN))).toHaveLength(1);
     expect(baris.filter((b) => !b.includes(LAIN))).toHaveLength(10);
+    // Cek 200 hanya ke repo -oss (lima jalur tiap repo), tak pernah ke nama lama.
+    const dasar = baris.filter((b) => !b.includes(LAIN));
+    for (const r of ["seneschal-oss", "hermes-client-oss"])
+      expect(dasar.filter((b) => b.includes(`repos/adamramadhn/${r}`))).toHaveLength(5);
+    expect(
+      dasar.filter((b) => /repos\/adamramadhn\/(seneschal|hermes-client)([/?\s]|$)/.test(b)),
+    ).toEqual([]);
     // Repo lain terjangkau (200) → GAGAL; pesan tidak menyebut nama dari env.
     const bin2 = stub("gh", "exit 0");
     const r2 = izin(env, bin2);
