@@ -1149,6 +1149,58 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
       expect(baris(d)).toHaveLength(0);
     });
 
+    it("DB mati sepanjang episode, hasil 0/1 → 1/1: SETIAP hasil punya baris journal sendiri (+ galat), tanpa baris DB", async () => {
+      const d = dunia({ berjalan: 1 });
+      const hasil = [
+        { dihentikan: 0, gagal: 1 },
+        { dihentikan: 1, gagal: 1 },
+      ];
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => hasil[Math.min(i++, hasil.length - 1)] as (typeof hasil)[number],
+      });
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let n = 0; n < 6; n++) await lintasan(d, g, 90);
+      const j = d.catatan.filter((c) => c.kejadian === "kuota_henti_plafon");
+      expect(j.map((c) => [c.jumlah, c.gagal])).toEqual([
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(hitung(d, "kuota_audit_gagal")).toBe(2);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    it("batas journal per episode saat DB mati: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris kuota_henti_plafon", async () => {
+      const d = dunia({ berjalan: 1 });
+      let k = 0;
+      const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: ++k }) });
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let n = 0; n < BARIS_HENTI_PLAFON_MAKS + 8; n++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(BARIS_HENTI_PLAFON_MAKS);
+    });
+
+    it("pembuangan tepat di resetsAt: pada now == akhir episode payload tertunda dibuang; 1 dtk sebelumnya masih ditulis", async () => {
+      const bawah = async (tambahMs: number) => {
+        const d = dunia({ berjalan: 2 });
+        const g = d.buat();
+        vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+          throw new Error("DB terkunci");
+        });
+        await lintasan(d, g, 90);
+        // Bacaan dibuat sah (dibaca = sekarang) dengan resetsAt tetap; jam dimajukan ke batas.
+        d.maju(RESET_S * 1000 - d.sekarang() + tambahMs);
+        d.tulis(90, 0, RESET_S + 3 * 86_400);
+        await g.pantau(true);
+        return baris(d).length;
+      };
+      expect(await bawah(-1000)).toBe(1);
+      expect(await bawah(0)).toBe(0);
+    });
+
     it("retry gagal + hasil henti baru: TIDAK menulis di lintasan yang sama; sesudah pulih yang tertulis payload TERBARU", async () => {
       const d = dunia({ berjalan: 1 });
       const hasil = [

@@ -120,8 +120,8 @@ export class GerbangKuota {
   private auditTertunda: {
     payload: Parameters<GerbangKuota["audit"]>[1];
     episode: { akhirMs: number; baris: number; jejak: string };
-    /** `kuota_audit_gagal` sudah dicatat untuk episode ini: tak diulang tiap lintasan (anti-banjir journal). */
-    galatDicatat: boolean;
+    /** Baris journal (kejadian + galat) yang sudah dicatat untuk payload tertunda episode ini; dibatasi (anti-banjir). */
+    jurnal: number;
   } | null = null;
 
   /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
@@ -181,15 +181,15 @@ export class GerbangKuota {
       gagal?: number;
       sebab?: string;
     },
-    /** `ulang`: percobaan tulis ulang (baris journal kejadian sudah dicatat); `galatDicatat`: `kuota_audit_gagal` sudah dicatat. */
-    opsi: { ulang?: boolean; galatDicatat?: boolean } = {},
+    /** `ulang`: percobaan tulis ulang; journal kejadian dan galat-nya sudah dicatat saat payload itu pertama gagal. */
+    opsi: { ulang?: boolean } = {},
   ): boolean {
     if (!opsi.ulang) this.catat({ kejadian: `kuota_${kejadian}`, ...d });
     try {
       this.o.status.catatAuditKuota({ kejadian, ...d });
       return true;
     } catch {
-      if (!opsi.galatDicatat) this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
+      if (!opsi.ulang) this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
       return false;
     }
   }
@@ -392,13 +392,10 @@ export class GerbangKuota {
         this.auditTertunda = null;
       const t = this.auditTertunda;
       if (t) {
-        if (this.audit("henti_plafon", t.payload, { ulang: true, galatDicatat: t.galatDicatat })) {
+        if (this.audit("henti_plafon", t.payload, { ulang: true })) {
           this.episodePlafon = t.episode;
           this.auditTertunda = null;
-        } else {
-          retryGagal = true;
-          t.galatDicatat = true;
-        }
+        } else retryGagal = true;
       }
       const n = await this.o.jumlahBerjalan();
       if (n < 1) return;
@@ -425,13 +422,19 @@ export class GerbangKuota {
       const episode = { akhirMs: e?.akhirMs ?? resetsAtMs, baris: (e?.baris ?? 0) + 1, jejak };
       // Gagal tulis (sekarang, atau retry sebelumnya masih gagal): simpan payload TERBARU, dicoba lagi lintasan
       // berikut (tanpa baris ganda bila sukses). Episode baru dicatat hanya saat baris benar-benar tertulis.
-      if (retryGagal) this.auditTertunda = { payload, episode, galatDicatat: true };
-      else if (!this.audit("henti_plafon", payload))
-        this.auditTertunda = { payload, episode, galatDicatat: true };
-      else {
-        this.episodePlafon = episode;
-        this.auditTertunda = null;
-      }
+      if (retryGagal) {
+        // Retry gagal: payload TERBARU menggantikan; hasil yang berbeda dari yang tertunda dijurnal (kejadian + galat,
+        // sekali) karena tak akan pernah lewat `audit()`; dibatasi `BARIS_HENTI_PLAFON_MAKS` baris journal per episode.
+        const lama = this.auditTertunda;
+        let jurnal = lama?.jurnal ?? 0;
+        if (lama && lama.episode.jejak !== jejak && jurnal < BARIS_HENTI_PLAFON_MAKS) {
+          this.catat({ kejadian: "kuota_henti_plafon", ...payload });
+          this.catat({ kejadian: "kuota_audit_gagal", audit: "henti_plafon" });
+          jurnal++;
+        }
+        this.auditTertunda = { payload, episode, jurnal };
+      } else if (this.audit("henti_plafon", payload)) this.episodePlafon = episode;
+      else this.auditTertunda = { payload, episode, jurnal: 1 };
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
     } finally {
