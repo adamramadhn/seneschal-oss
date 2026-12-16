@@ -56,6 +56,9 @@ const KUOTA_UJI = {
   }),
 };
 
+/** Gerbang sumber daya longgar: tes tak bergantung pada keadaan sumber daya (disk/memori) host. */
+const SUMBER_DAYA_LONGGAR = async () => ({ boleh: true }) as const;
+
 /** Spool + direktori unit lengkap seperti sesudah MS2; `kurang` = jalur relatif yang TIDAK dibuat. */
 function lingkungan(kurang: string[] = []) {
   const akar = dirSementara();
@@ -421,6 +424,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         dirPwa: l.dirPwa,
         peluncurSlot: palsu,
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => [] },
           kirimCairn: kirimCairn as Apa,
           catat: (k) => {
@@ -547,6 +551,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
             },
           },
           timpa: {
+            sumberDaya: SUMBER_DAYA_LONGGAR,
             unit: { daftarUnitAktif: async () => [] },
             kirimCairn: (async () => []) as Apa,
             catat: (x) => void catatan.push(x),
@@ -614,6 +619,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
           },
         },
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => [`seneschal-sesi-plan@${UUID_A}.service`] },
           kirimCairn: (async () => []) as Apa,
           catat: (x) => void catatan.push(x),
@@ -644,6 +650,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       };
       const st = await bukaStatusDaemon({ dir: status });
       let probe = 0;
+      let daftarPanggilan = 0;
       const catatan: Apa[] = [];
       try {
         st.mulaiAlur("T-5", "adamramadhn/seneschal");
@@ -665,22 +672,30 @@ describe("seneschal daemon dengan perakitan produksi", () => {
             },
           },
           timpa: {
+            sumberDaya: SUMBER_DAYA_LONGGAR,
             unit: {
               daftarUnitAktif: async () => {
-                // Perilaku, bukan jejak tumpukan: daftar unit gagal dibaca di SETIAP panggilan.
-                if (kasus === "daftar_gagal") throw new Error("systemctl tak tersedia");
+                // Berdasarkan URUTAN panggilan (bukan stack): panggilan 1 = rekonstruksi slot siklus (harus
+                // berhasil agar jadwal berjalan sampai gerbang kuota); sesudahnya (slotProbeBebas) gagal.
+                daftarPanggilan++;
+                if (kasus === "daftar_gagal" && daftarPanggilan > 1)
+                  throw new Error("systemctl tak tersedia");
                 return [];
               },
             },
             kirimCairn: (async () => []) as Apa,
             catat: (x) => void catatan.push(x),
           },
-        })(k, kred, { env: ENV, catat: () => {} })(st);
+        })(k, kred, { env: ENV, catat: (x) => void catatan.push(x as Apa) })(st);
         if (kasus === "perencana")
           (r.siklus as Apa).berjalan = () => [
             { kunci: "T-5", slot: "plan", jenis: "perencana", sesi: UUID_A },
           ];
         await r.siklus.langkah();
+        // Bukti positif: gerbang kuota benar-benar berjalan dan menunda probe karena slot (bukan siklus yang diam).
+        expect(catatan).toContainEqual(
+          expect.objectContaining({ kejadian: "kuota_probe_ditunda", sebab: "slot_dipakai" }),
+        );
         expect(probe).toBe(0);
         expect(new PenghitungProbe(status, 24).sisa()).toBe(24);
         expect(catatan.filter((x) => x.kejadian === "sesi_mulai")).toEqual([]);
@@ -728,6 +743,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         },
         penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => units },
           kirimCairn: (async () => []) as Apa,
         },
@@ -764,6 +780,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         }),
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: {
             daftarUnitAktif: async () => {
               daftar++;
@@ -824,6 +841,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         },
         penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => units },
           kirimCairn: (async () => []) as Apa,
         },
@@ -864,6 +882,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
         penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => [`seneschal-sesi-plan@${UUID_A}.service`] },
           kirimCairn: (async () => []) as Apa,
         },
@@ -958,7 +977,11 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         ...l,
         peer,
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
-        timpa: { unit: { daftarUnitAktif: async () => [] }, catat: (k) => void catatan.push(k) },
+        timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
+          unit: { daftarUnitAktif: async () => [] },
+          catat: (k) => void catatan.push(k),
+        },
       }),
       { proses: prosesPalsu, awalanKredensial: "/" },
     );
@@ -1042,6 +1065,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         peer,
         peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
         timpa: {
+          sumberDaya: SUMBER_DAYA_LONGGAR,
           unit: { daftarUnitAktif: async () => [] },
           kirimCairn: kirimCairn as Apa,
           catat: (k) => void catatan.push(k),
@@ -1090,6 +1114,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
           ...l,
           peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
           timpa: {
+            sumberDaya: SUMBER_DAYA_LONGGAR,
             unit: { daftarUnitAktif: async () => [] },
             catat: () => {
               socketJembatan ||= existsSync(join(l.dirJembatan, "p1", "sock"));

@@ -116,6 +116,11 @@ export class GerbangKuota {
    * Berakhir oleh bacaan < plafon atau lewat `resetsAt` bacaan pembuka.
    */
   private episodePlafon: { akhirMs: number; baris: number; jejak: string } | null = null;
+  /** Audit `henti_plafon` yang gagal ditulis: dicoba lagi di awal tiap lintasan plafon, juga bila sesi sudah habis. */
+  private auditTertunda: {
+    payload: Parameters<GerbangKuota["audit"]>[1];
+    episode: { akhirMs: number; baris: number; jejak: string };
+  } | null = null;
 
   /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
   private probeGagal = 0;
@@ -346,7 +351,10 @@ export class GerbangKuota {
     const persen = persenKuota(b.utilisasi);
     // Plafon DULU, sebelum membaca ambang dari DB: galat DB tak boleh melewatkan henti paksa.
     if (persen >= this.o.plafon) await this.hentiPlafon(persen, b.resetsAt * 1000, now);
-    else this.episodePlafon = null;
+    else {
+      this.episodePlafon = null;
+      this.auditTertunda = null; // episode berakhir (di bawah plafon): audit tertunda tak lagi relevan
+    }
     const ambang = this.ambangEfektif();
     if (this.jedaAmbang === null) {
       if (persen >= ambang) this.masukAmbang(b, persen, ambang);
@@ -373,6 +381,15 @@ export class GerbangKuota {
     if (this.sedangHenti) return;
     this.sedangHenti = true;
     try {
+      // Retry audit yang gagal ditulis SEBELUM `n < 1`: sesi bisa sudah berhenti (henti berhasil) lintasan berikutnya.
+      let retryGagal = false;
+      const t = this.auditTertunda;
+      if (t) {
+        if (this.audit("henti_plafon", t.payload)) {
+          this.episodePlafon = t.episode;
+          this.auditTertunda = null;
+        } else retryGagal = true;
+      }
       const n = await this.o.jumlahBerjalan();
       if (n < 1) return;
       let h: { dihentikan: number; gagal: number; galatDaftar?: boolean };
@@ -388,20 +405,22 @@ export class GerbangKuota {
       const jejak = `${h.dihentikan}|${h.gagal}|${h.galatDaftar === true}`;
       const e = this.episodePlafon;
       if (e && (e.jejak === jejak || e.baris >= BARIS_HENTI_PLAFON_MAKS)) return;
-      const tertulis = this.audit("henti_plafon", {
+      const payload = {
         utilisasi: persen,
         baru: this.o.plafon,
         jumlah: h.dihentikan,
         gagal: h.gagal,
         ...(h.galatDaftar && { sebab: "daftar_unit_gagal" }),
-      });
-      // Gagal tulis: episode/jejak TAK dicatat, sehingga lintasan berikut mencoba lagi (tanpa baris ganda bila sukses).
-      if (tertulis)
-        this.episodePlafon = {
-          akhirMs: e?.akhirMs ?? resetsAtMs,
-          baris: (e?.baris ?? 0) + 1,
-          jejak,
-        };
+      };
+      const episode = { akhirMs: e?.akhirMs ?? resetsAtMs, baris: (e?.baris ?? 0) + 1, jejak };
+      // Gagal tulis (sekarang, atau retry sebelumnya masih gagal): simpan payload TERBARU, dicoba lagi lintasan
+      // berikut (tanpa baris ganda bila sukses). Episode baru dicatat hanya saat baris benar-benar tertulis.
+      if (retryGagal || !this.audit("henti_plafon", payload))
+        this.auditTertunda = { payload, episode };
+      else {
+        this.episodePlafon = episode;
+        this.auditTertunda = null;
+      }
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
     } finally {

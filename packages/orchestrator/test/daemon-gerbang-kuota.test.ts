@@ -1086,6 +1086,24 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
     expect(baris(d)[0]).toMatchObject({ gagal: 1, utilisasi: 90 });
   });
 
+  it("audit awal gagal ditulis, henti berhasil, lintasan berikut n=0 → retry tetap jalan, akhirnya tepat SATU baris", async () => {
+    const d = dunia({ berjalan: 2 });
+    const g = d.buat();
+    const tulis = vi.spyOn(d.status, "catatAuditKuota");
+    tulis.mockImplementationOnce(() => {
+      throw new Error("DB terkunci");
+    });
+    await lintasan(d, g, 90); // 2 sesi dihentikan, audit gagal
+    expect(d.henti.n).toBe(1);
+    expect(baris(d)).toHaveLength(0);
+    await lintasan(d, g, 90); // n = 0 sekarang: retry audit tertunda berhasil
+    expect(baris(d)).toHaveLength(1);
+    await lintasan(d, g, 90);
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(1);
+    expect(baris(d)[0]).toMatchObject({ jumlah: 2, gagal: 0 });
+  });
+
   it("batas keras per episode: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris, henti tetap dicoba", async () => {
     const d = dunia({ berjalan: 1 });
     let percobaan = 0;
