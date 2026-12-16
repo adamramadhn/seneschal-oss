@@ -30,7 +30,7 @@ import { dirSementara, hapusDirSementara } from "./sementara.js";
 // biome-ignore lint/suspicious/noExplicitAny: palsu
 type Apa = any;
 
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const sibuk = () => new GalatStatus("STATUS_SQL_GAGAL", "dikunci", true);
 const palsuStatus = { dibuatBaru: false } as unknown as StatusDaemon;
 

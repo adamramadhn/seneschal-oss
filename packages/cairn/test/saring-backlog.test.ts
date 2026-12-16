@@ -47,7 +47,7 @@ describe("penyaring: kredensial melampaui batas pola", () => {
     for (const s of [
       "catatan_wajib digantikan versi_basi bukan_waiting versi_wajib",
       "approval APR-12 berstatus decided, bukan waiting",
-      "PRJ-1 T-1 PND-3 task:T-1 blocking_for: task:T-12 repo adamramadhn/seneschal o/r",
+      "PRJ-1 T-1 PND-3 task:T-1 blocking_for: task:T-12 repo adamramadhn/seneschal-oss o/r",
       "2026-12-04T00:00:00.000Z oleh pemilik@contoh.id rute /ledger/approvals/APR-1",
       "depends_on maksimal 100 task",
       "pada 12:30:45, baris:1, setuju/tolak, std::io::Error",

@@ -197,6 +197,8 @@ export class SiklusDaemon {
   private lajuDialarm = false;
   /** `jedaLajuSampai` yang sudah dicatat (log sekali per jeda, bukan tiap tick). */
   private jedaDicatat = 0;
+  /** Task yang alurnya milik repo LAIN dan sudah dicatat+dialarm (sekali per task per proses). */
+  private readonly repoLainDicatat = new Set<string>();
   private readonly jam: () => number;
   private readonly cairn;
   private readonly unit: SumberUnit;
@@ -355,8 +357,7 @@ export class SiklusDaemon {
   }
 
   private async langkahCi() {
-    for (const a of this.k.status.daftarAlur("ci"))
-      await this.perTask("ci", a.task, () => this.ciSatu(a));
+    for (const a of this.alurRepoIni("ci")) await this.perTask("ci", a.task, () => this.ciSatu(a));
   }
 
   private async ciSatu(a: AlurTercatat) {
@@ -386,7 +387,7 @@ export class SiklusDaemon {
   }
 
   private async langkahPemilik() {
-    for (const a of this.k.status.daftarAlur("pemilik"))
+    for (const a of this.alurRepoIni("pemilik"))
       await this.perTask("pemilik", a.task, () => this.pemilikSatu(a));
   }
 
@@ -451,7 +452,7 @@ export class SiklusDaemon {
   }
 
   private async langkahAntre() {
-    const antre = this.k.status.daftarAlur("antre");
+    const antre = this.alurRepoIni("antre");
     if (antre.length === 0) return;
     // #90 S1: alur `antre` tersangkut (crash sesudah Cairn merged/halted sebelum `pindah`, pemilik meng-halt
     // lewat Cairn, rekonsiliasi start mencatat merged) dicocokkan dengan item antrean Cairn terbaru task itu.
@@ -465,7 +466,7 @@ export class SiklusDaemon {
         else if (terbaru?.status === "halted")
           await this.pindah(a.task, { jenis: "halted", kode: "CAIRN_HALTED" });
       });
-    if (this.k.status.daftarAlur("antre").length === 0) return;
+    if (this.alurRepoIni("antre").length === 0) return;
     const gerbang = gerbangM3c({
       cairn: this.cairn,
       diff: (_repo, basis, sha) => ambilFaktaDiff(this.k.git, this.k.mirrorPath, basis, sha),
@@ -524,6 +525,30 @@ export class SiklusDaemon {
     return { tabel, anomaliSlot, sumberDaya };
   }
 
+  /**
+   * Penjaga repo: hanya alur milik repo terkonfigurasi (`k.repo`) yang diproses di SEMUA fase; sisanya
+   * dilewati (tidak dihapus, daemon tak gagal). Satu kali per task: catatan jurnal + alarm, supaya pemilik
+   * tahu ada baris lama (mis. repo pra-migrasi) yang tak akan pernah diproses.
+   */
+  private alurRepoIni(fase: FaseAlur) {
+    const semua = this.k.status.daftarAlur(fase);
+    for (const a of semua)
+      if (a.repo !== this.k.repo && !this.repoLainDicatat.has(a.task)) {
+        this.repoLainDicatat.add(a.task);
+        this.catat({ kejadian: "alur_repo_lain_dilewati", task: a.task, repo: a.repo });
+        void this.k.alarm
+          .kirim({
+            repo: this.k.repo,
+            repoAlur: a.repo,
+            task: a.task,
+            kode: "ALUR_REPO_LAIN",
+            pascaMerge: false,
+          })
+          .catch(() => {});
+      }
+    return semua.filter((a) => a.repo === this.k.repo);
+  }
+
   private async jadwalkan() {
     // Riset ToS M5b: selama jeda batas laju tak ada sesi baru (antrean merge tetap: tanpa LLM).
     if (this.jedaLajuSampai > this.jam()) {
@@ -541,9 +566,10 @@ export class SiklusDaemon {
       ["pekerja", "pekerja"],
       ["review", "reviewer"],
     ] as const)
-      for (const a of this.k.status.daftarAlur(fase))
+      for (const a of this.alurRepoIni(fase)) {
         if (!(await this.specMenunggu(a.task)))
           alurSiap.push(siap(a.task, jenis, a.urutan, a.masukMs));
+      }
     const perencana: TaskSiap[] = [];
     for (const id of this.k.status.permintaanBaru()) {
       const p = this.k.status.permintaan(id);

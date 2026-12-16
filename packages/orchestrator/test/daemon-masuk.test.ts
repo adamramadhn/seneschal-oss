@@ -33,7 +33,7 @@ const baca = (d: string | undefined, n: string) =>
 const kode = (kode: string) => expect.objectContaining({ kode });
 
 const ENV_SAH = {
-  SENESCHAL_REPO: "adamramadhn/seneschal",
+  SENESCHAL_REPO: "adamramadhn/seneschal-oss",
   SENESCHAL_PROJECT: "PRJ-1",
 };
 
@@ -95,7 +95,7 @@ describe("titik masuk daemon: credential dan konfigurasi", () => {
   it("uraiKonfigDaemon: --status-dir absolut + env drop-in tervalidasi; Cairn hanya 127.0.0.1", () => {
     expect(uraiKonfigDaemon(["--status-dir", "/var/lib/seneschal"], ENV_SAH)).toEqual({
       statusDir: "/var/lib/seneschal",
-      repo: "adamramadhn/seneschal",
+      repo: "adamramadhn/seneschal-oss",
       project: "PRJ-1",
       cairnUrl: "http://127.0.0.1:7420",
       intervalMs: 30_000,
@@ -183,7 +183,7 @@ function dasar(o: Partial<OpsiDaemon> = {}) {
   const alarm: Apa[] = [];
   const opsi: OpsiDaemon = {
     dir: "/status",
-    repo: ["adamramadhn/seneschal"],
+    repo: ["adamramadhn/seneschal-oss"],
     alarm: {
       kirim: async (a) => {
         urutan.push(`alarm:${a.kode}`);
@@ -204,7 +204,7 @@ function dasar(o: Partial<OpsiDaemon> = {}) {
       urutan.push("rakit");
       return {
         siklus,
-        rekonsiliasi: [{ repo: "adamramadhn/seneschal" } as Apa],
+        rekonsiliasi: [{ repo: "adamramadhn/seneschal-oss" } as Apa],
         mulaiServer: async () => {
           urutan.push("server");
           return async () => void urutan.push("server_henti");

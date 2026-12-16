@@ -1059,7 +1059,7 @@ gagal() { echo "GAGAL: $*; $B dihapus"; rm -rf "$B"; exit 1; }
 chmod 0755 "$B" || gagal "chmod $B"
 G="git -c safe.directory= -c core.fsmonitor= -c core.hooksPath=/dev/null"
 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= timeout 300 $G clone --quiet --no-checkout "$REMOTE" "$CO" ||
-  gagal "clone gagal (kredensial GitHub root atau jaringan); laporkan ke pemilik"
+  gagal "clone gagal (jaringan atau GitHub tak terjangkau; repo publik, tanpa kredensial); laporkan ke pemilik"
 [ "$(stat -c %u "$B") $(stat -c %u "$CO")" = "0 0" ] || gagal "$B/$CO bukan milik root"
 $G -C "$CO" checkout --quiet --detach "$SHA" || gagal "SHA tidak ada di repo"
 [ "$($G -C "$CO" rev-parse HEAD)" = "$SHA" ] || gagal "HEAD checkout bukan SHA"
@@ -1177,13 +1177,13 @@ tanpa salinan/sumber: pakai blok "Tahap 5 (ulang; token sudah terpasang)" di baw
   satu newline akhir. Catat tanggal pembuatan (berlaku satu tahun).
 - **GitHub daemon** (K5) → `/etc/seneschal/github-token` **root:root 0600**, direktori root 0700. Daemon (M5b)
   memuatnya lewat `LoadCredential=`, jadi user `seneschal` dan subprosesnya tak bisa membaca berkas langsung;
-  sesi dan proxy: `InaccessiblePaths=/etc/seneschal`. Fine-grained (`github_pat_…`), repo `seneschal` +
-  `hermes-client` saja: Contents RW, Pull requests RW, Actions read, Commit statuses read; **tanpa
+  sesi dan proxy: `InaccessiblePaths=/etc/seneschal`. Fine-grained (`github_pat_…`), repo `seneschal-oss` +
+  `hermes-client-oss` saja: Contents RW, Pull requests RW, Actions read, Commit statuses read; **tanpa
   Workflows/Administration**. **Tanpa Checks**: izin Checks tidak tersedia untuk fine-grained PAT (hanya
   GitHub App; `check-runs` → 403 `Resource not accessible by personal access token`), jadi gerbang CI memakai
   Actions API (§10.3 S14). Dicek tanpa operasi tulis (`gh api` dengan `GH_TOKEN` env sementara) untuk
-  **kedua** repo: repo, `commits/HEAD` (Contents), `pulls` (Pull requests), `actions/runs?head_sha=<SHA>`
-  (Actions), status `commits/HEAD` (Commit statuses) → 200; repo privat lain → 404. Repo itu dibaca dari env **`SENESCHAL_CEK_REPO_LAIN`** (`owner/nama`,
+  **kedua** repo (publik, jadi 200 hanya membuktikan token VALID, bukan hak tulisnya; Contents RW/Pull requests RW/Actions read per repo `-oss` ditegaskan pemilik di pengaturan token): repo, `commits/HEAD` (Contents), `pulls` (Pull requests), `actions/runs?head_sha=<SHA>`
+  (Actions), status `commits/HEAD` (Commit statuses) → 200; repo privat lain → 404 (repo lama pra-migrasi tak dipersyaratkan 404: dicabut belakangan, setelah pemasangan ini). Repo itu dibaca dari env **`SENESCHAL_CEK_REPO_LAIN`** (`owner/nama`,
   `^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`), nilainya `__REPO_LAIN__` dari pemilik: repo privat sungguhan yang tak boleh
   terjangkau token. Tak ada nilai bawaan (repo karangan selalu 404 sehingga cek jadi hampa); env kosong atau salah
   format → `GAGAL` di awal tahap 5, sebelum salinan/pemasangan apa pun, tanpa mencetak nilainya. Blok tahap 5
@@ -1475,7 +1475,7 @@ berubah, tahap 7 wajib.
 **Rollback jalur pembaruan:** wrapper/helper (tahap 3) dan drop-in unit (tahap 6) harus dari SHA yang
 sama; jangan memasang berkas lib dari satu SHA dengan drop-in dari SHA lain. Bila percobaan gagal:
 
-1. Hapus checkout percobaan yang gagal (tahap 12-nya tak jalan, jadi `B` repo privat 0755 tertinggal di
+1. Hapus checkout percobaan yang gagal (tahap 12-nya tak jalan, jadi `B` (checkout repo publik, 0755) tertinggal di
    `/var/tmp`) dengan blok berikut, `__TS__` = TS percobaan **gagal** (hanya checkout; bukan blok di bagian Rollback
    di bawah, yang mencopot seluruh pemasangan):
    ```sh
@@ -1554,11 +1554,11 @@ systemctl daemon-reload
 ## Ringkasan MS2 untuk pemilik (dasar prompt Hermes)
 
 **Yang hanya bisa dilakukan pemilik (sebelum Hermes mulai):**
-1. **`SHA`**: commit `main` yang disetujui (40 heks); Hermes meng-clone repo privat pada SHA itu.
+1. **`SHA`**: commit `main` yang disetujui (40 heks); Hermes meng-clone repo publik pada SHA itu.
 2. **Token OAuth:** jalankan `claude setup-token` (berlaku satu tahun), serahkan lewat kanal rahasia, catat
    tanggal kedaluwarsanya. Pencabutan: pengaturan akun Claude, lalu Hermes mengganti berkas dan me-restart
    `seneschal-egress`.
-3. **Token GitHub daemon (K5):** fine-grained, repo `seneschal` + `hermes-client` saja; Contents RW, Pull
+3. **Token GitHub daemon (K5):** fine-grained, repo `seneschal-oss` + `hermes-client-oss` saja; Contents RW, Pull
    requests RW, Actions read, Commit statuses read; **tanpa Workflows dan Administration**; Checks tidak ada
    untuk fine-grained PAT (gerbang CI lewat Actions API, S14)
    (ditegaskan pemilik; tak bisa dicek otomatis). Diserahkan lewat kanal rahasia; disimpan root:root 0600
@@ -1574,7 +1574,7 @@ pemasangan MS2"; tiap blok `( set -eu; umask 022 … )` siap tempel memanggil `d
 
 | Tahap | Isi |
 |---|---|
-| 0 | Clone repo privat (root, `GIT_TERMINAL_PROMPT=0`, `safe.directory` dikosongkan, tanpa fsmonitor/hook) ke `mktemp -d /var/tmp/seneschal-ms2-<TS>.XXXXXXXX`/`co` (milik root), `checkout --detach <SHA>`, verifikasi HEAD = SHA dan SHA ⊂ main; berkas variabel `/root/seneschal-ms2-<TS>.env` |
+| 0 | Clone repo publik (root, `GIT_TERMINAL_PROMPT=0`, `safe.directory` dikosongkan, tanpa fsmonitor/hook) ke `mktemp -d /var/tmp/seneschal-ms2-<TS>.XXXXXXXX`/`co` (milik root), `checkout --detach <SHA>`, verifikasi HEAD = SHA dan SHA ⊂ main; berkas variabel `/root/seneschal-ms2-<TS>.env` |
 | 1 | Prasyarat: systemd ≥ 257, Node ≥ 22.15 (`process.execve`), `tini`+`xfsprogs` (simulasi apt dulu: tanpa `Remv`/upgrade; `--no-install-recommends`), `bwrap`/`unshare`/`curl`/`gh`/`ip`/`ss`/`python3`/…, `fs.protected_hardlinks=1`, `df -h /` |
 | 2 | User/grup: `seneschal`, `seneschal-agent-{p1,p2,rev,plan}`, `seneschal-egress` |
 | 3 | Berkas root: `deploy/lib/*` (termasuk `egress.mjs`), tiga berkas `deploy/matriks/` untuk dalam unit, `deploy/claude/{settings.json,CLAUDE.md}`, direktori netral, README |
@@ -1871,6 +1871,20 @@ esac
 echo "MUNDUR M5b $MODE OK" | tee -a /root/seneschal-m5b-mundur.log
 )
 ```
+
+### Runbook alarm `ALUR_REPO_LAIN`
+
+- **Arti:** tabel alur di status daemon berisi baris untuk repo yang BUKAN `SENESCHAL_REPO` (mis. baris lama
+  pra-migrasi). Daemon hanya memproses alur repo terkonfigurasi di semua fase, jadi baris itu dilewati dan
+  tidak pernah dihapus. Jurnal memuat `alur_repo_lain_dilewati` (task, repo baris) dan alarm membawa `repoAlur`;
+  keduanya muncul sekali per task per proses (restart mengulanginya).
+- **Seharusnya tidak terjadi:** instalasi baru hanya mengelola repo `-oss`. Muncul berarti status daemon
+  diwarisi dari instalasi lama atau `SENESCHAL_REPO` diubah.
+- **Penyelesaian:** (1) pastikan `SENESCHAL_REPO` memang repo yang dikehendaki. (2) Bila baris itu sisa lama,
+  batalkan task-nya di Cairn: bila task itu bertanda repo terkonfigurasi, daemon (`hentikanDibatalkan`)
+  menghentikan baris lamanya pada siklus berikut; selain itu baris tak berbahaya (hanya dilewati) dan pemilik
+  memutuskan: biarkan, atau jalankan daemon terpisah untuk repo itu. Jangan menyunting
+  basis data status secara manual.
 
 ### Pembaruan kode daemon: PWA v3 `arahan` (skema status aditif)
 

@@ -231,7 +231,7 @@ describe("sumberTugasDaemon", () => {
 
   const alur = (task: string, fase: string, o: Record<string, unknown> = {}) => ({
     task,
-    repo: "adamramadhn/seneschal",
+    repo: "adamramadhn/seneschal-oss",
     fase,
     putaran: 0,
     head: null,
@@ -248,7 +248,7 @@ describe("sumberTugasDaemon", () => {
         [
           {
             task: "T-4",
-            repo: "adamramadhn/seneschal",
+            repo: "adamramadhn/seneschal-oss",
             status: "merged",
             urutan: 4,
             diperbarui: "2026-12-08T02:00:00Z",
@@ -275,7 +275,7 @@ describe("sumberTugasDaemon", () => {
         pr: 124,
         head: H,
         diperbarui: "2026-12-08T02:00:00.000Z",
-        repo: "adamramadhn/seneschal",
+        repo: "adamramadhn/seneschal-oss",
         putaran: 1,
         kode: null,
       },
@@ -308,7 +308,7 @@ describe("sumberTugasDaemon", () => {
           // Alur `antre` tersangkut sementara Cairn sudah merged: Cairn menang.
           {
             task: "T-6",
-            repo: "adamramadhn/seneschal",
+            repo: "adamramadhn/seneschal-oss",
             status: "merged",
             urutan: 9,
             diperbarui: "2026-12-08T09:00:00Z",
@@ -324,7 +324,7 @@ describe("sumberTugasDaemon", () => {
           // Item lama (urutan lebih kecil) tak menimpa yang baru.
           {
             task: "T-6",
-            repo: "adamramadhn/seneschal",
+            repo: "adamramadhn/seneschal-oss",
             status: "halted",
             urutan: 1,
             diperbarui: "2026-12-08T01:00:00Z",
@@ -549,7 +549,7 @@ describe("alarmJournal: susulan review #83 S3", () => {
 });
 
 describe("sumberArahanDaemon (v3)", () => {
-  const REPO = "adamramadhn/seneschal";
+  const REPO = "adamramadhn/seneschal-oss";
   const K = (i: number) => `kunci_Arahan-${String(i).padStart(4, "0")}`;
 
   it("repo/project dari konfigurasi daemon; idempoten per kunci; bentrok → GalatOpPwa KUNCI_BENTROK", async () => {

@@ -440,7 +440,7 @@ describe("m5b: pasang.sh", () => {
         encoding: "utf8",
       }).stdout.trim();
     const sah =
-      "SENESCHAL_REPO=adamramadhn/seneschal SENESCHAL_PROJECT=PRJ-2 SENESCHAL_AKUN_GITHUB=adamramadhn " +
+      "SENESCHAL_REPO=adamramadhn/seneschal-oss SENESCHAL_PROJECT=PRJ-2 SENESCHAL_AKUN_GITHUB=adamramadhn " +
       "SENESCHAL_CAIRN_MC2=0 SENESCHAL_SESI_PER_HARI=20 SENESCHAL_PWA_USER=hermes-pwa " +
       "SENESCHAL_PWA_CGROUP=/system.slice/hermes-client.service";
     expect(jalankan(sah)).toBe("ok");
@@ -918,7 +918,7 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
     return { status: r.status, out: r.stdout + r.stderr };
   };
   const urai = (...arg: string[]) => sh('urai_konfig_m5 "$@" && echo OK', ...arg);
-  const WAJIB = ["REPO=adamramadhn/seneschal", "PROJECT=PRJ-1", "AKUN_GITHUB=seneschal-bot"];
+  const WAJIB = ["REPO=adamramadhn/seneschal-oss", "PROJECT=PRJ-1", "AKUN_GITHUB=seneschal-bot"];
   it("drop-in: hanya SENESCHAL_* yang diberikan, urutan tetap, kepala TS/SHA", () => {
     const r = sh(
       'urai_konfig_m5 "$@" && isi_konfig_m5 T1 abc',
@@ -933,7 +933,7 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       [
         "# Dibuat tahap m5 M5b (TS T1, SHA abc). NON-RAHASIA; rahasia hanya lewat LoadCredential.",
         "[Service]",
-        'Environment="SENESCHAL_REPO=adamramadhn/seneschal"',
+        'Environment="SENESCHAL_REPO=adamramadhn/seneschal-oss"',
         'Environment="SENESCHAL_PROJECT=PRJ-1"',
         'Environment="SENESCHAL_AKUN_GITHUB=seneschal-bot"',
         'Environment="SENESCHAL_SESI_PER_HARI=0"',
@@ -1022,19 +1022,19 @@ describe("m5b m5: fungsi.sh (argumen konfigurasi, drop-in, gerbang kode, petunju
       let ts = true;
       try {
         uraiKonfigDaemon(["--status-dir", "/x"], {
-          SENESCHAL_REPO: "adamramadhn/seneschal",
+          SENESCHAL_REPO: "adamramadhn/seneschal-oss",
           SENESCHAL_PROJECT: v,
         });
       } catch {
         ts = false;
       }
       expect(
-        urai("REPO=adamramadhn/seneschal", `PROJECT=${v}`, "AKUN_GITHUB=a").status === 0,
+        urai("REPO=adamramadhn/seneschal-oss", `PROJECT=${v}`, "AKUN_GITHUB=a").status === 0,
         v,
       ).toBe(ts);
     }
     // Repo terdaftar lolos pola shell (lapis definitif = uraiKonfigDaemon dari dist).
-    expect(urai("REPO=adamramadhn/hermes-client", "PROJECT=PRJ-2", "AKUN_GITHUB=a").out).toBe(
+    expect(urai("REPO=adamramadhn/hermes-client-oss", "PROJECT=PRJ-2", "AKUN_GITHUB=a").out).toBe(
       "OK\n",
     );
     expect(urai("REPO=tanpa-garis-miring", "PROJECT=PRJ-2", "AKUN_GITHUB=a").status).toBe(99);

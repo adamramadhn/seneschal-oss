@@ -237,7 +237,7 @@ describe("W1 #111: credential git ke github.com (repo privat) tanpa token di arg
     // argv git (`-c` tetap) dan env git tak memuat token.
     expect(JSON.stringify([opsiKonfigGit(k), envGit(k)])).not.toContain(TOKEN);
     const isi = await jalankanGit(k, ["credential", "fill"], {
-      stdin: "protocol=https\nhost=github.com\npath=adamramadhn/seneschal.git\n\n",
+      stdin: "protocol=https\nhost=github.com\npath=adamramadhn/seneschal-oss.git\n\n",
     });
     expect(isi.kode).toBe(0);
     expect(isi.stdout).toContain("username=x-access-token\n");
@@ -341,7 +341,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
   };
   const prosesPalsu = { on: () => {}, off: () => {}, exit: () => {} } as Apa;
   const ENV = {
-    SENESCHAL_REPO: "adamramadhn/seneschal",
+    SENESCHAL_REPO: "adamramadhn/seneschal-oss",
     SENESCHAL_PROJECT: "PRJ-1",
     SENESCHAL_CAIRN_URL: "http://127.0.0.1:9",
     SENESCHAL_AKUN_GITHUB: "seneschal-bot",
@@ -373,7 +373,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     const status = dirSementara();
     // Task siap: alur pekerja T-5 di status daemon (seperti sesudah spec/kontrak disetujui).
     const st0 = await bukaStatusDaemon({ dir: status });
-    st0.mulaiAlur("T-5", "adamramadhn/seneschal");
+    st0.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
     st0.tutup();
     // Harian baru = habis (gagal-tertutup) sampai pemilik me-reset; jatah tersedia agar jeda satu-satunya penahan.
     new PenghitungHarian(status, 7).reset();
@@ -458,7 +458,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     expect(a.log).toContainEqual(
       expect.objectContaining({ kejadian: "pwa_tak_dipasang", dir: l.dirPwa }),
     );
-    expect(existsSync(join(status, "mirror", "adamramadhn__seneschal.git"))).toBe(true);
+    expect(existsSync(join(status, "mirror", "adamramadhn__seneschal-oss.git"))).toBe(true);
     // W1 #111: credential git dari credential github-token (berkas 0600), tak pernah di log.
     expect(readFileSync(join(status, "git", "kredensial"), "utf8")).toBe(
       "RAHASIA-github-token-0123456789\n",
@@ -530,7 +530,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       const probe: { argumen: readonly string[]; stdin: string }[] = [];
       const catatan: Apa[] = [];
       try {
-        st.mulaiAlur("T-5", "adamramadhn/seneschal");
+        st.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
         new PenghitungHarian(status, 7).reset();
         new KendaliJeda(status).lanjut();
         const r = await perakitanProduksi({
@@ -595,7 +595,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     let probe = 0;
     const catatan: Apa[] = [];
     try {
-      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      st.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
       new PenghitungHarian(status, 7).reset();
       new KendaliJeda(status).lanjut();
       const r = await perakitanProduksi({
@@ -646,7 +646,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       let probe = 0;
       const catatan: Apa[] = [];
       try {
-        st.mulaiAlur("T-5", "adamramadhn/seneschal");
+        st.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
         new PenghitungHarian(status, 7).reset();
         new KendaliJeda(status).lanjut();
         const r = await perakitanProduksi({
@@ -706,7 +706,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     let dibaca = Date.now() - 360_000;
     const dihentikan: string[] = [];
     try {
-      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      st.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
       new PenghitungHarian(status, 7).reset();
       new KendaliJeda(status).lanjut();
       const r = await perakitanProduksi({
@@ -801,7 +801,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     let dibaca = Date.now() - 360_000; // basi: sesi baru wajib probe
     const dihentikan: string[] = [];
     try {
-      st.mulaiAlur("T-5", "adamramadhn/seneschal");
+      st.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
       new PenghitungHarian(status, 7).reset();
       new KendaliJeda(status).lanjut();
       const r = await perakitanProduksi({
@@ -902,7 +902,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     // Pilot T-4: PR/head task berasal dari alur daemon (Cairn tanpa MC2 tak membawa `pr`/`head_sha`).
     const H = "d".repeat(40);
     const st0 = await bukaStatusDaemon({ dir: status });
-    st0.mulaiAlur("T-9", "adamramadhn/seneschal");
+    st0.mulaiAlur("T-9", "adamramadhn/seneschal-oss");
     st0.terapkanAlur("T-9", { jenis: "pr", pr: 124, head: H });
     st0.tutup();
     const henti = new AbortController();
@@ -935,7 +935,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
         id: "t-2",
         ok: true,
         hasil: {
-          tugas: [{ task: "T-9", pr: 124, head: H, repo: "adamramadhn/seneschal", putaran: 0 }],
+          tugas: [{ task: "T-9", pr: 124, head: H, repo: "adamramadhn/seneschal-oss", putaran: 0 }],
         },
       });
       k.kirim({ v: 1, id: "t-1", op: "tugas" });
@@ -976,7 +976,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
     const l = lingkungan();
     const status = dirSementara();
     const st0 = await bukaStatusDaemon({ dir: status });
-    st0.mulaiAlur("T-5", "adamramadhn/seneschal");
+    st0.mulaiAlur("T-5", "adamramadhn/seneschal-oss");
     st0.tutup();
     new PenghitungHarian(status, 7).reset();
     new KendaliJeda(status).lanjut();

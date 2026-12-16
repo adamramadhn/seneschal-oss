@@ -67,7 +67,7 @@ export const JALUR_PWA_BAWAAN = "/run/seneschal/pwa";
 export const BERKAS_KREDENSIAL_GIT = join("git", "kredensial");
 
 /**
- * W1 #111: credential git HTTPS ke `github.com` (repo privat; `KlienGh.push`, fetch mirror). Token ditulis
+ * W1 #111: credential git HTTPS ke `github.com` (`KlienGh.push`, fetch mirror). Token ditulis
  * atomik ke `<status>/git/kredensial` (0600, direktori 0700, `O_EXCL|O_NOFOLLOW` lalu rename). Helper yang
  * dikembalikan (dipasang `opsiKonfigGit` sebagai `credential.https://github.com.helper`) adalah potongan
  * shell yang HANYA memakai builtin `sh` (`test`, `read`, `printf`): token dibaca dari berkas saat git meminta,
@@ -419,7 +419,7 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const cwdNetral = join(k.statusDir, "netral");
       for (const d of [dirLog, cwdNetral, join(k.statusDir, "mirror")])
         mkdirSync(d, { recursive: true, mode: 0o700 });
-      // W1 #111: repo PRIVAT → git ke github.com (fetch mirror, push cabang) butuh credential. Hanya klien
+      // W1 #111: push cabang dan fetch mirror ke github.com butuh credential (repo publik: baca anonim, tulis perlu token). Hanya klien
       // GitHub + mirror yang memakai helper; git siklus (bundle/karantina, data sesi) tanpa credential.
       const git = konfigGit({ batasWaktuMs: 120_000 });
       const gitGithub = konfigGit({

@@ -52,10 +52,8 @@ export type PutusanCI = { lolos: true } | { lolos: false; kode: KodeCI; tunggu: 
 
 /** Nama job wajib bawaan per repo (§5.2), salinan baru tiap panggilan; repo lain → `undefined`. */
 export function checkWajibBawaan(repo: string): string[] | undefined {
-  // `-oss` = nama baru sesudah repo dipindah (publik): aturan sama persis dengan nama lama.
-  if (repo === "adamramadhn/seneschal" || repo === "adamramadhn/seneschal-oss") return ["test"];
-  if (repo === "adamramadhn/hermes-client" || repo === "adamramadhn/hermes-client-oss")
-    return ["check (node 22)", "check (node 26)"];
+  if (repo === "adamramadhn/seneschal-oss") return ["test"];
+  if (repo === "adamramadhn/hermes-client-oss") return ["check (node 22)", "check (node 26)"];
   return undefined;
 }
 

@@ -157,7 +157,7 @@ describe("evaluasiPenerimaan: penyaring #77 S1/S2", () => {
   );
 
   it("seneschal: hanya packages/*/test/**/*.test.ts (include vitest tiap paket)", () => {
-    const R = "adamramadhn/seneschal";
+    const R = "adamramadhn/seneschal-oss";
     const nilai = (path: string) => evaluasiPenerimaan(f(e(path, ['it("KP-1")'])), ["a"], R);
     expect(nilai("packages/orchestrator/test/a.test.ts")).toEqual({ lolos: true });
     expect(nilai("packages/cairn/test/sub/b.test.ts")).toEqual({ lolos: true });

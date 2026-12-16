@@ -18,7 +18,7 @@ import { commit, g } from "./git/helpers.js";
 import { BINER_PALSU, bacaEcho, siapkanDir, UUID_A } from "./helpers.js";
 
 const k = konfigGit({ batasWaktuMs: 30_000 });
-const SEN = "adamramadhn/seneschal";
+const SEN = "adamramadhn/seneschal-oss";
 const RENCANA = {
   judul: "Fitur login",
   ringkasan: "Rencana\nsingkat",
@@ -195,7 +195,7 @@ describe("jalankanPerencanaan (M4): rencana tervalidasi, terikat basis + brief",
 
   it.each([
     ["project", { project: "PRJ-2" }],
-    ["repo", { repo: "adamramadhn/hermes-client" }],
+    ["repo", { repo: "adamramadhn/hermes-client-oss" }],
     ["basis", { basis: "b".repeat(40) }],
   ] as const)("review #69 C1: brief untuk %s lain → galat tanpa sesi", async (_, beda) => {
     const s = siap();

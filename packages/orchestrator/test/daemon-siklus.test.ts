@@ -51,7 +51,7 @@ const TOKEN = {
   system: "system-token-0123456789abcdef012345678",
   agent: "agent-token-0123456789abcdef0123456789",
 };
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const AKUN = "seneschal-bot";
 const PEKERJA = join(dirname(fileURLToPath(import.meta.url)), "pekerja-palsu.mjs");
 const RENCANA = {
@@ -94,7 +94,7 @@ function githubPalsu(asal: string, mirror: string, ci: { gagal: boolean }) {
         baseRefName: "main",
         headRefName: `seneschal/${task}`,
         headRefOid: kepala(task),
-        headRepository: { name: "seneschal" },
+        headRepository: { name: "seneschal-oss" },
         headRepositoryOwner: { login: "adamramadhn" },
         mergedBy: m ? { login: AKUN } : null,
         mergeCommit: m ? { oid: m.oid } : null,
@@ -426,6 +426,24 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
     expect(d.status.alur(task)).toMatchObject({ fase: "ci", pr: 7 });
   });
 
+  it("penjaga repo: alur milik repo LAIN tak dijadwalkan, dicatat sekali, tak dihapus; alur repo sendiri tetap jalan", async () => {
+    const d = await dunia();
+    const task = await d.siapTask();
+    d.status.mulaiAlur(task, REPO);
+    d.status.mulaiAlur("T-99", "adamramadhn/lain-oss");
+    await d.putar();
+    await d.putar();
+    expect(d.status.alur("T-99")).toMatchObject({ fase: "pekerja", repo: "adamramadhn/lain-oss" });
+    expect(d.status.sesiTask("T-99")).toEqual([]);
+    expect(d.log.filter((x) => x.kejadian === "alur_repo_lain_dilewati")).toEqual([
+      expect.objectContaining({ task: "T-99", repo: "adamramadhn/lain-oss" }),
+    ]);
+    // Satu alarm sekali per task (bukan tiap siklus), supaya pemilik tahu baris lama tak diproses.
+    expect(d.alarm).toHaveLength(1);
+    expect(d.alarm[0]).toMatchObject({ task: "T-99", kode: "ALUR_REPO_LAIN" });
+    expect(d.status.alur(task)?.fase).not.toBe("pekerja"); // alur repo sendiri tetap berjalan
+  });
+
   it("pilot M7: mirror instalasi baru KOSONG → perencana & pekerja menyegarkan main dulu (bukan BASIS_GAGAL)", async () => {
     const d = await dunia({ mirrorKosong: true });
     const task = await d.siapTask();
@@ -566,6 +584,53 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
     await d.s.langkah();
     expect(d.status.alur("T-91")).toMatchObject({ fase: "selesai" });
     expect(d.status.alur("T-92")).toMatchObject({ fase: "berhenti", kode: "HALTED:CAIRN_HALTED" });
+  });
+
+  it("penjaga repo: baris repo LAIN di fase ci/pemilik/antre tak disentuh (walau Cairn punya item merged repo ini, task sama)", async () => {
+    let item: Apa[] = [];
+    const d = await dunia({
+      antrean: (asli) =>
+        Object.assign(Object.create(asli), {
+          daftar: async () => [...(await asli.daftar()), ...item],
+        }),
+    });
+    const LAIN = "adamramadhn/lain-oss";
+    const head = "a".repeat(40);
+    const urut: Record<string, Apa[]> = {
+      "T-93": [{ jenis: "pr", pr: 7, head }],
+      "T-94": [
+        { jenis: "pr", pr: 7, head },
+        { jenis: "ci_hijau", head },
+        { jenis: "putusan", head, putusan: "aman" },
+      ],
+      "T-95": [
+        { jenis: "pr", pr: 7, head },
+        { jenis: "ci_hijau", head },
+        { jenis: "putusan", head, putusan: "aman" },
+        { jenis: "antre" },
+      ],
+    };
+    for (const [t, ps] of Object.entries(urut)) {
+      d.status.mulaiAlur(t, LAIN);
+      for (const x of ps) d.status.terapkanAlur(t, x);
+    }
+    const fase = (t: string) => d.status.alur(t)?.fase;
+    expect(["T-93", "T-94", "T-95"].map(fase)).toEqual(["ci", "pemilik", "antre"]);
+    item = ["T-93", "T-94", "T-95"].map((t, i) => ({
+      task: t,
+      repo: REPO,
+      status: "merged",
+      urutan: i + 1,
+      diperbarui: "x",
+    }));
+    const awal = ["T-93", "T-94", "T-95"].map((t) => JSON.stringify(d.status.alur(t)));
+    await d.putar();
+    await d.putar();
+    expect(["T-93", "T-94", "T-95"].map((t) => JSON.stringify(d.status.alur(t)))).toEqual(awal);
+    expect(d.status.sesiTask("T-93")).toEqual([]);
+    // Satu alarm per task (bukan tiap siklus), memuat repo baris.
+    expect(d.alarm.filter((a) => a.kode === "ALUR_REPO_LAIN")).toHaveLength(3);
+    expect(d.alarm[0]).toMatchObject({ kode: "ALUR_REPO_LAIN", repoAlur: LAIN });
   });
 
   it("#90 S3: perbaikan dari gerbang (KP-2 tak dinamai) → brief putaran berikutnya memuat kode + penjelasan gerbang", async () => {

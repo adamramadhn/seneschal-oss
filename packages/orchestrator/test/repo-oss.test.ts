@@ -13,17 +13,17 @@ import {
   validasiRencana,
 } from "../src/index.js";
 
-// Migrasi repo publik: nama `-oss` WAJIB berperilaku identik dengan nama lama pasangannya, nama lama
-// tidak berubah, dan nama mirip tetap ditolak (fail-closed).
+// Migrasi repo publik: hanya nama `-oss` yang terdaftar; nama lama (privat) dan nama mirip ditolak
+// (fail-closed).
 
 // biome-ignore lint/suspicious/noExplicitAny: masukan rusak
 type Apa = any;
 
-const PASANGAN: readonly (readonly [lama: string, baru: string])[] = [
-  ["adamramadhn/seneschal", "adamramadhn/seneschal-oss"],
-  ["adamramadhn/hermes-client", "adamramadhn/hermes-client-oss"],
-];
+const REPO_OSS = ["adamramadhn/seneschal-oss", "adamramadhn/hermes-client-oss"] as const;
+// Nama repo lama (privat, pra-migrasi) sudah tidak didaftarkan: diperlakukan sebagai repo tak dikenal.
 const MIRIP = [
+  "adamramadhn/seneschal",
+  "adamramadhn/hermes-client",
   "adamramadhn/seneschal-oss2",
   "adamramadhn/Seneschal-OSS",
   "adamramadhn/seneschal-OSS",
@@ -62,68 +62,33 @@ const fakta = (...entri: EntriDiff[]): FaktaDiff => ({
   entri,
 });
 
-const BERKAS = [
-  "docs/a.md",
-  "docs/sub/b.md",
-  "docs/fase-3-orkestrator.md",
-  "docs/kartu-approval.md",
-  "docs/kontrak-v2.md",
-  "docs/keputusan-desain.md",
-  "docs/ledger.md",
-  "docs/DOCS.MD",
-  "Docs/a.md",
-  "docs/a.txt",
-  "docs/.hermes.md",
-  "README.md",
-  "src/a.ts",
-  "auth.ts",
-  "packages/x/test/a.test.ts",
-  ".github/workflows/ci.yml",
-  "deploy/a.sh",
-  "CLAUDE.md",
-];
-
-describe("peta repo: nama -oss = salinan aturan nama lama", () => {
-  it.each(PASANGAN)("POLA_NON_SENSITIF_REPO/POLA_SENSITIF_REPO: %s ≡ %s", (lama, baru) => {
-    expect(POLA_NON_SENSITIF_REPO[baru]).toEqual(POLA_NON_SENSITIF_REPO[lama]);
-    expect(POLA_SENSITIF_REPO[baru]).toEqual(POLA_SENSITIF_REPO[lama]);
-    expect(POLA_NON_SENSITIF_REPO[baru]).toBeDefined();
-    expect(Object.isFrozen(POLA_NON_SENSITIF_REPO[baru])).toBe(true);
-    expect(Object.isFrozen(POLA_SENSITIF_REPO[baru])).toBe(true);
+describe("peta repo: hanya repo -oss terdaftar", () => {
+  it.each(REPO_OSS)("%s terdaftar, beku", (r) => {
+    expect(POLA_NON_SENSITIF_REPO[r]).toEqual(["docs/**/*.md"]);
+    expect(Object.isFrozen(POLA_NON_SENSITIF_REPO[r])).toBe(true);
+    expect(Object.isFrozen(POLA_SENSITIF_REPO[r])).toBe(true);
   });
 
-  it("nama lama tidak berubah", () => {
-    expect(POLA_NON_SENSITIF_REPO["adamramadhn/seneschal"]).toEqual(["docs/**/*.md"]);
-    expect(POLA_NON_SENSITIF_REPO["adamramadhn/hermes-client"]).toEqual(["docs/**/*.md"]);
-    expect(POLA_SENSITIF_REPO["adamramadhn/seneschal"]).toEqual([
+  it("aturan normatif per repo", () => {
+    expect(POLA_SENSITIF_REPO["adamramadhn/seneschal-oss"]).toEqual([
       "docs/fase-3-orkestrator.md",
       "docs/kartu-approval.md",
       "docs/kontrak-v2.md",
       "docs/keputusan-desain.md",
     ]);
-    expect(POLA_SENSITIF_REPO["adamramadhn/hermes-client"]).toEqual(["docs/ledger.md"]);
+    expect(POLA_SENSITIF_REPO["adamramadhn/hermes-client-oss"]).toEqual(["docs/ledger.md"]);
   });
 
-  it("hanya empat repo terdaftar (tak ada entri liar)", () => {
-    const semua = [...PASANGAN.flat()].sort();
+  it("hanya dua repo terdaftar (tak ada entri liar, nama lama tak ada)", () => {
+    const semua = [...REPO_OSS].sort();
     expect(Object.keys(POLA_NON_SENSITIF_REPO).sort()).toEqual(semua);
     expect(Object.keys(POLA_SENSITIF_REPO).sort()).toEqual(semua);
   });
 });
 
 describe("checkWajibBawaan", () => {
-  it.each(PASANGAN)("%s ≡ %s", (lama, baru) => {
-    expect(checkWajibBawaan(baru)).toEqual(checkWajibBawaan(lama));
-    expect(checkWajibBawaan(baru)).toBeDefined();
-  });
-
-  it("nama lama tidak berubah; salinan baru tiap panggilan", () => {
-    expect(checkWajibBawaan("adamramadhn/seneschal")).toEqual(["test"]);
+  it("check wajib bawaan; salinan baru tiap panggilan", () => {
     expect(checkWajibBawaan("adamramadhn/seneschal-oss")).toEqual(["test"]);
-    expect(checkWajibBawaan("adamramadhn/hermes-client")).toEqual([
-      "check (node 22)",
-      "check (node 26)",
-    ]);
     expect(checkWajibBawaan("adamramadhn/hermes-client-oss")).toEqual([
       "check (node 22)",
       "check (node 26)",
@@ -140,7 +105,7 @@ describe("checkWajibBawaan", () => {
 });
 
 describe("repoDikenal", () => {
-  it.each(PASANGAN.flat())("%s dikenal", (n) => {
+  it.each(REPO_OSS)("%s dikenal", (n) => {
     expect(repoDikenal(n)).toBe(true);
   });
   it.each([...MIRIP, null, undefined, 5, {}, ["adamramadhn/seneschal-oss"]])("%j ditolak", (n) => {
@@ -149,36 +114,8 @@ describe("repoDikenal", () => {
 });
 
 describe("berkasSensitif", () => {
-  it.each(PASANGAN)("%s ≡ %s untuk semua path uji", (lama, baru) => {
-    const f = fakta(...BERKAS.map((p) => e(p)));
-    const hasilLama = berkasSensitif(f, { repo: lama });
-    expect(hasilLama.ok).toBe(true);
-    expect(berkasSensitif(f, { repo: baru })).toEqual(hasilLama);
-    for (const p of BERKAS) {
-      const g = fakta(e(p));
-      expect(berkasSensitif(g, { repo: baru })).toEqual(berkasSensitif(g, { repo: lama }));
-    }
-    // Pola tambahan reviewer ikut identik.
-    const tambahan = ["docs/a.md"];
-    expect(berkasSensitif(f, { repo: baru, tambahan })).toEqual(
-      berkasSensitif(f, { repo: lama, tambahan }),
-    );
-  });
-
-  it("nama lama tidak berubah (dokumen biasa non-sensitif, normatif sensitif)", () => {
+  it("dokumen biasa non-sensitif, normatif sensitif", () => {
     const s = (repo: string, p: string) => berkasSensitif(fakta(e(p)), { repo });
-    expect(s("adamramadhn/seneschal", "docs/a.md")).toEqual({ ok: true, berkas: [] });
-    expect(s("adamramadhn/seneschal", "docs/kontrak-v2.md")).toEqual({
-      ok: true,
-      berkas: ["docs/kontrak-v2.md"],
-    });
-    expect(s("adamramadhn/seneschal", "docs/ledger.md")).toEqual({ ok: true, berkas: [] });
-    expect(s("adamramadhn/hermes-client", "docs/ledger.md")).toEqual({
-      ok: true,
-      berkas: ["docs/ledger.md"],
-    });
-    expect(s("adamramadhn/hermes-client", "docs/kontrak-v2.md")).toEqual({ ok: true, berkas: [] });
-    // Nama -oss: sama persis.
     expect(s("adamramadhn/seneschal-oss", "docs/a.md")).toEqual({ ok: true, berkas: [] });
     expect(s("adamramadhn/seneschal-oss", "docs/kontrak-v2.md")).toEqual({
       ok: true,
@@ -213,11 +150,8 @@ describe("cakupanMungkinSensitif (perencana)", () => {
     ["docs/a.md", "src/a.ts"],
     ["docs/a?.md"],
   ];
-  it.each(PASANGAN)("%s ≡ %s", (lama, baru) => {
-    for (const c of CAKUPAN) {
-      expect(cakupanMungkinSensitif(baru, c)).toEqual(cakupanMungkinSensitif(lama, c));
-      expect(cakupanMungkinSensitif(baru, c)).not.toBeNull();
-    }
+  it.each(REPO_OSS)("%s: cakupan dinilai", (r) => {
+    for (const c of CAKUPAN) expect(cakupanMungkinSensitif(r, c)).not.toBeNull();
   });
   it.each(MIRIP)("nama mirip %j → null", (n) => {
     expect(cakupanMungkinSensitif(n, ["docs/a.md"])).toBeNull();
@@ -240,10 +174,8 @@ describe("validasiRencana: RENCANA_REPO_TIDAK_DIKENAL", () => {
       },
     ],
   });
-  it.each(PASANGAN)("%s ≡ %s", (lama, baru) => {
-    const hasilLama = validasiRencana(rencana(), lama);
-    expect(hasilLama.sah).toBe(true);
-    expect(validasiRencana(rencana(), baru)).toEqual(hasilLama);
+  it.each(REPO_OSS)("%s sah", (r) => {
+    expect(validasiRencana(rencana(), r).sah).toBe(true);
   });
   it.each(MIRIP)("nama mirip %j → RENCANA_REPO_TIDAK_DIKENAL", (n) => {
     expect(validasiRencana(rencana(), n)).toEqual({
@@ -258,24 +190,15 @@ describe("evaluasiPenerimaan / POLA_TES_CI", () => {
   const TES_LUAR = "src/x.test.ts";
   const f = (path: string) => fakta(e(path, ['it("KP-1")'], { status: "A", modeLama: "000000" }));
 
-  it("POLA_TES_CI: seneschal-oss ≡ seneschal; hermes-client(-oss) memakai bawaan (tanpa entri)", () => {
-    expect(POLA_TES_CI.get("adamramadhn/seneschal-oss")).toEqual(
-      POLA_TES_CI.get("adamramadhn/seneschal"),
-    );
-    expect(POLA_TES_CI.get("adamramadhn/seneschal")).toEqual(["packages/*/test/**/*.test.ts"]);
-    expect(POLA_TES_CI.has("adamramadhn/hermes-client")).toBe(false);
+  it("POLA_TES_CI: hanya seneschal-oss; hermes-client-oss memakai bawaan (tanpa entri)", () => {
+    expect(POLA_TES_CI.get("adamramadhn/seneschal-oss")).toEqual(["packages/*/test/**/*.test.ts"]);
+    expect(POLA_TES_CI.has("adamramadhn/seneschal")).toBe(false);
     expect(POLA_TES_CI.has("adamramadhn/hermes-client-oss")).toBe(false);
     for (const n of MIRIP) expect(POLA_TES_CI.has(n)).toBe(false);
   });
 
-  it.each(PASANGAN)("%s ≡ %s", (lama, baru) => {
-    for (const p of [TES_SEN, TES_LUAR, "docs/x.test.md", "a.spec.ts"]) {
-      expect(evaluasiPenerimaan(f(p), ["a"], baru)).toEqual(evaluasiPenerimaan(f(p), ["a"], lama));
-    }
-  });
-
-  it("seneschal(-oss): hanya packages/*/test dihitung; tes di luar itu tidak", () => {
-    for (const r of ["adamramadhn/seneschal", "adamramadhn/seneschal-oss"]) {
+  it("seneschal-oss: hanya packages/*/test dihitung; tes di luar itu tidak", () => {
+    for (const r of ["adamramadhn/seneschal-oss"]) {
       expect(evaluasiPenerimaan(f(TES_SEN), ["a"], r)).toEqual({ lolos: true });
       expect(evaluasiPenerimaan(f(TES_LUAR), ["a"], r)).toMatchObject({
         lolos: false,
@@ -284,8 +207,8 @@ describe("evaluasiPenerimaan / POLA_TES_CI", () => {
     }
   });
 
-  it("hermes-client(-oss): bawaan vitest (tes di mana saja dihitung)", () => {
-    for (const r of ["adamramadhn/hermes-client", "adamramadhn/hermes-client-oss"]) {
+  it("hermes-client-oss: bawaan vitest (tes di mana saja dihitung)", () => {
+    for (const r of ["adamramadhn/hermes-client-oss"]) {
       expect(evaluasiPenerimaan(f(TES_LUAR), ["a"], r)).toEqual({ lolos: true });
     }
   });

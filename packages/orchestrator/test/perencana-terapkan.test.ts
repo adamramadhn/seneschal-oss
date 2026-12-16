@@ -18,7 +18,7 @@ const cairnSrc = (p: string) =>
 const { buatApp } = await cairnSrc("http/app.ts");
 const { Ledger } = await cairnSrc("service/ledger.ts");
 
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const TOKEN = {
   owner: "owner-token-0123456789abcdef0123456789",
   system: "system-token-0123456789abcdef012345678",
@@ -267,7 +267,7 @@ describe("terapkanRencana (M4): task induk/anak + kartu spec/kontrak system di C
 
   it.each([
     ["project", { project: "PRJ-2" }],
-    ["repo", { repo: "adamramadhn/hermes-client" }],
+    ["repo", { repo: "adamramadhn/hermes-client-oss" }],
   ] as const)(
     "review #69 C1: bukti rencana untuk %s lain → ARGUMEN_TIDAK_VALID tanpa Cairn",
     async (_, beda) => {

@@ -113,9 +113,6 @@ export const POLA_SENSITIF: readonly string[] = Object.freeze([
  * `sensitif_tambahan`, dan entri aneh. Repo tak terdaftar → `REPO_TIDAK_DIKENAL`.
  */
 export const POLA_NON_SENSITIF_REPO: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  "adamramadhn/seneschal": Object.freeze(["docs/**/*.md"]),
-  "adamramadhn/hermes-client": Object.freeze(["docs/**/*.md"]),
-  // Nama baru sesudah repo dipindah (publik): aturan SAMA PERSIS dengan nama lama.
   "adamramadhn/seneschal-oss": Object.freeze(["docs/**/*.md"]),
   "adamramadhn/hermes-client-oss": Object.freeze(["docs/**/*.md"]),
 });
@@ -130,9 +127,6 @@ const NORMATIF_SENESCHAL = [
 // Desain keamanan /api/ledger, dirujuk normatif oleh kontrak-v2 (review r5 S3).
 const NORMATIF_HERMES = ["docs/ledger.md"] as const;
 export const POLA_SENSITIF_REPO: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  "adamramadhn/seneschal": Object.freeze([...NORMATIF_SENESCHAL]),
-  "adamramadhn/hermes-client": Object.freeze([...NORMATIF_HERMES]),
-  // Nama baru sesudah repo dipindah (publik): aturan SAMA PERSIS dengan nama lama.
   "adamramadhn/seneschal-oss": Object.freeze([...NORMATIF_SENESCHAL]),
   "adamramadhn/hermes-client-oss": Object.freeze([...NORMATIF_HERMES]),
 });

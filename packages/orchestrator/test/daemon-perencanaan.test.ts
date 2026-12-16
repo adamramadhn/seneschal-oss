@@ -28,7 +28,7 @@ const TOKEN = {
   system: "system-token-0123456789abcdef012345678",
   agent: "agent-token-0123456789abcdef0123456789",
 };
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const SESI = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].map(
   (n) => `${n.repeat(8)}-bbbb-4bbb-8bbb-${n.repeat(12)}`,
 );

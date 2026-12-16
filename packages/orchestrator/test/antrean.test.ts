@@ -24,7 +24,7 @@ const tanpa = (o: Apa, k: string) => {
 };
 const TIDAK_VALID = { lolos: false, kode: "MASUKAN_TIDAK_VALID" };
 
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const WF = ".github/workflows/ci.yml";
 const job = (o: Apa = {}) => ({
   id: 1,
@@ -449,14 +449,14 @@ describe("evaluasiCI (§5.2, Actions API M2a3)", () => {
   it("konstanta bawaan §5.2", () => {
     expect(EVENT_CI).toEqual(["pull_request", "push"]);
     expect(Object.isFrozen(EVENT_CI)).toBe(true);
-    expect(checkWajibBawaan("adamramadhn/seneschal")).toEqual(["test"]);
-    expect(checkWajibBawaan("adamramadhn/hermes-client")).toEqual(HERMES);
+    expect(checkWajibBawaan("adamramadhn/seneschal-oss")).toEqual(["test"]);
+    expect(checkWajibBawaan("adamramadhn/hermes-client-oss")).toEqual(HERMES);
     expect(checkWajibBawaan("adamramadhn/lain")).toBeUndefined();
     expect(checkWajibBawaan("AdamRamadhn/seneschal")).toBeUndefined();
     expect(checkWajibBawaan("__proto__")).toBeUndefined();
     // Salinan baru: mengubah hasil tidak memengaruhi panggilan berikutnya.
-    checkWajibBawaan("adamramadhn/seneschal")?.push("palsu");
-    expect(checkWajibBawaan("adamramadhn/seneschal")).toEqual(["test"]);
+    checkWajibBawaan("adamramadhn/seneschal-oss")?.push("palsu");
+    expect(checkWajibBawaan("adamramadhn/seneschal-oss")).toEqual(["test"]);
   });
 });
 
@@ -623,7 +623,7 @@ describe("evaluasiCI: masukan rusak → MASUKAN_TIDAK_VALID, tak melempar", () =
 });
 
 describe("verifikasiMetadataPR (§5.1 butir 8)", () => {
-  const URL7 = "https://github.com/adamramadhn/seneschal/pull/7";
+  const URL7 = "https://github.com/adamramadhn/seneschal-oss/pull/7";
   const meta = (o: Apa = {}) => ({
     number: 7,
     url: URL7,
@@ -633,12 +633,12 @@ describe("verifikasiMetadataPR (§5.1 butir 8)", () => {
     baseRefName: "main",
     headRefName: "seneschal/T-12",
     headRefOid: SHA,
-    headRepository: { id: "R_x", name: "seneschal" },
+    headRepository: { id: "R_x", name: "seneschal-oss" },
     headRepositoryOwner: { id: "U_x", login: "adamramadhn" },
     ...o,
   });
   const har = (o: Apa = {}) => ({
-    repo: "adamramadhn/seneschal",
+    repo: "adamramadhn/seneschal-oss",
     task: "T-12",
     pr: 7,
     sha: SHA,
@@ -667,14 +667,14 @@ describe("verifikasiMetadataPR (§5.1 butir 8)", () => {
     ],
     [
       "url http",
-      meta({ url: "http://github.com/adamramadhn/seneschal/pull/7" }),
+      meta({ url: "http://github.com/adamramadhn/seneschal-oss/pull/7" }),
       har(),
       gagal("PR_REPO_SALAH"),
     ],
     ["number beda", meta({ number: 8 }), har(), gagal("PR_NOMOR_SALAH")],
     [
       "url nomor beda",
-      meta({ url: "https://github.com/adamramadhn/seneschal/pull/8" }),
+      meta({ url: "https://github.com/adamramadhn/seneschal-oss/pull/8" }),
       har(),
       gagal("PR_NOMOR_SALAH"),
     ],

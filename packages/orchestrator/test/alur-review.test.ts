@@ -63,7 +63,7 @@ async function dunia(berkas = "src/a.ts", kriteria: string[] | null = ["fitur a 
   cloneDibuat.push(clone);
   const opsi = (o: Partial<OpsiLangkahReview> = {}): OpsiLangkahReview => ({
     task: "T-7",
-    repo: "adamramadhn/seneschal",
+    repo: "adamramadhn/seneschal-oss",
     sha: x,
     ujungMain: main,
     putaran: 0,
@@ -349,7 +349,7 @@ const TOKEN = {
   system: "system-token-0123456789abcdef012345678",
   agent: "agent-token-0123456789abcdef0123456789",
 };
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 
 /** Cairn in-process; `nTask` task dibuat, yang terakhir dipakai (`T-<nTask>`). */
 function duniaCairn(nTask = 1) {

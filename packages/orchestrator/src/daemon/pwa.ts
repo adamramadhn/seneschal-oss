@@ -483,6 +483,9 @@ export function alarmJournal(catat: (k: Record<string, unknown>) => void): Alarm
           kejadian: "alarm",
           // #83 S3: hanya string asli (objek ber-`toString` tak lolos lewat koersi `RegExp.test`).
           repo: teksSah(a?.repo, RE_REPO) ? a.repo : "?",
+          ...(a?.repoAlur !== undefined && {
+            repoAlur: teksSah(a.repoAlur, RE_REPO) ? a.repoAlur : "?",
+          }),
           task: teksSah(a?.task, RE_TASK) ? a.task : "?",
           kode: teksSah(a?.kode, RE_KODE_ALARM) ? a.kode : "KODE_TIDAK_VALID",
           pascaMerge: a?.pascaMerge === true,

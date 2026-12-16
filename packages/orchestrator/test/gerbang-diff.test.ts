@@ -23,8 +23,8 @@ import { commit, dirBaru, g } from "./git/helpers.js";
 // biome-ignore lint/suspicious/noExplicitAny: masukan rusak
 type Apa = any;
 
-const SEN = { repo: "adamramadhn/seneschal" };
-const HC = { repo: "adamramadhn/hermes-client" };
+const SEN = { repo: "adamramadhn/seneschal-oss" };
+const HC = { repo: "adamramadhn/hermes-client-oss" };
 
 /** Repo kerja: `main` dengan basis; `fitur` bercabang dari basis. Mirror = clone bare. */
 function repo() {
