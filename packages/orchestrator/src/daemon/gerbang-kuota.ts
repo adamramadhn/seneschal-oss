@@ -111,10 +111,23 @@ export class GerbangKuota {
   private sedangHenti = false;
   /**
    * Episode plafon (memori; restart = satu baris tambahan itu wajar): audit `henti_plafon` ditulis saat episode mulai
-   * dan hanya saat hasilnya berubah material (`jejak`: jumlah gagal + galat daftar), maks `BARIS_HENTI_PLAFON_MAKS`.
+   * dan hanya saat hasilnya berubah material (`jejak`: jumlah dihentikan + gagal + galat daftar), maks `BARIS_HENTI_PLAFON_MAKS`
+   * baris DB. `jejak` = hasil baris TERAKHIR yang benar-benar tertulis; `jurnalGagal` = baris journal untuk hasil yang
+   * gagal/belum tertulis (juga dibatasi `BARIS_HENTI_PLAFON_MAKS` per EPISODE, anti-banjir).
    * Berakhir oleh bacaan < plafon atau lewat `resetsAt` bacaan pembuka.
    */
-  private episodePlafon: { akhirMs: number; baris: number; jejak: string } | null = null;
+  private episodePlafon: {
+    akhirMs: number;
+    baris: number;
+    jejak: string | null;
+    jurnalGagal: number;
+  } | null = null;
+  /**
+   * Hasil henti plafon TERBARU yang belum tertulis ke DB (memori saja; hilang saat restart): dicoba lagi di awal tiap
+   * lintasan plafon, juga bila sesi sudah habis. Pembanding dedup selama ada (bukan baris tertulis terakhir).
+   */
+  private auditTertunda: { payload: Parameters<GerbangKuota["audit"]>[1]; jejak: string } | null =
+    null;
 
   /** Backoff probe: gagal beruntun dan waktu paling cepat probe berikutnya (memori; restart = mulai bersih). */
   private probeGagal = 0;
@@ -159,7 +172,12 @@ export class GerbangKuota {
     } catch {}
   }
 
-  /** Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang. */
+  /**
+   * Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang.
+   * Mengembalikan `true` hanya bila baris DB benar-benar tertulis (pemanggil yang perlu mencoba ulang memakainya).
+   * `ulang` = percobaan tulis ulang payload tertunda (journal-nya sudah dicatat saat gagal; berhasil terlambat →
+   * `kuota_audit_pulih`, gagal lagi → senyap); `jurnalGagal: false` = jatah journal gagal episode habis.
+   */
   private audit(
     kejadian: KejadianAuditKuota,
     d: {
@@ -170,13 +188,19 @@ export class GerbangKuota {
       gagal?: number;
       sebab?: string;
     },
-  ): void {
-    this.catat({ kejadian: `kuota_${kejadian}`, ...d });
+    opsi: { ulang?: boolean; jurnalGagal?: boolean } = {},
+  ): boolean {
     try {
       this.o.status.catatAuditKuota({ kejadian, ...d });
     } catch {
-      this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
+      if (!opsi.ulang && opsi.jurnalGagal !== false) {
+        this.catat({ kejadian: `kuota_${kejadian}`, ...d });
+        this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
+      }
+      return false;
     }
+    this.catat({ kejadian: opsi.ulang ? "kuota_audit_pulih" : `kuota_${kejadian}`, ...d });
+    return true;
   }
 
   ambangTersimpan(): number {
@@ -340,7 +364,10 @@ export class GerbangKuota {
     const persen = persenKuota(b.utilisasi);
     // Plafon DULU, sebelum membaca ambang dari DB: galat DB tak boleh melewatkan henti paksa.
     if (persen >= this.o.plafon) await this.hentiPlafon(persen, b.resetsAt * 1000, now);
-    else this.episodePlafon = null;
+    else {
+      this.episodePlafon = null;
+      this.auditTertunda = null; // episode berakhir (di bawah plafon): audit tertunda tak lagi relevan
+    }
     const ambang = this.ambangEfektif();
     if (this.jedaAmbang === null) {
       if (persen >= ambang) this.masukAmbang(b, persen, ambang);
@@ -367,6 +394,18 @@ export class GerbangKuota {
     if (this.sedangHenti) return;
     this.sedangHenti = true;
     try {
+      // Episode berakhir karena lewat `resetsAt` (jendela baru): hasil tertunda dibuang, episode baru dimulai.
+      if (this.episodePlafon && now >= this.episodePlafon.akhirMs) {
+        this.episodePlafon = null;
+        this.auditTertunda = null;
+      }
+      // Retry audit yang gagal ditulis SEBELUM `n < 1`: sesi bisa sudah berhenti (henti berhasil) lintasan berikutnya.
+      const t = this.auditTertunda;
+      if (t && this.episodePlafon && this.audit("henti_plafon", t.payload, { ulang: true })) {
+        this.episodePlafon.baris++;
+        this.episodePlafon.jejak = t.jejak;
+        this.auditTertunda = null;
+      }
       const n = await this.o.jumlahBerjalan();
       if (n < 1) return;
       let h: { dihentikan: number; gagal: number; galatDaftar?: boolean };
@@ -378,18 +417,38 @@ export class GerbangKuota {
         this.catat({ kejadian: "kuota_henti_plafon_gagal" });
       }
       // Retry henti tiap lintasan, tetapi audit sekali per episode + saat hasil berubah material (anti-banjir).
-      if (this.episodePlafon && now >= this.episodePlafon.akhirMs) this.episodePlafon = null;
-      const jejak = `${h.gagal}|${h.galatDaftar === true}`;
+      // Pembanding = hasil tertunda (bila ada) atau baris tertulis terakhir: tiap perubahan, juga kembali ke hasil
+      // lama, punya baris journal sendiri seperti sebelum retry ada.
+      const jejak = `${h.dihentikan}|${h.gagal}|${h.galatDaftar === true}`;
+      this.episodePlafon ??= { akhirMs: resetsAtMs, baris: 0, jejak: null, jurnalGagal: 0 };
       const e = this.episodePlafon;
-      if (e && (e.jejak === jejak || e.baris >= BARIS_HENTI_PLAFON_MAKS)) return;
-      this.episodePlafon = { akhirMs: e?.akhirMs ?? resetsAtMs, baris: (e?.baris ?? 0) + 1, jejak };
-      this.audit("henti_plafon", {
+      const ref = this.auditTertunda?.jejak ?? e.jejak;
+      if (ref === jejak || e.baris >= BARIS_HENTI_PLAFON_MAKS) return;
+      const payload = {
         utilisasi: persen,
         baru: this.o.plafon,
         jumlah: h.dihentikan,
         gagal: h.gagal,
         ...(h.galatDaftar && { sebab: "daftar_unit_gagal" }),
-      });
+      };
+      const jatah = e.jurnalGagal < BARIS_HENTI_PLAFON_MAKS;
+      if (this.auditTertunda) {
+        // DB masih gagal (retry di atas gagal). Kembali ke hasil yang sudah tertulis: tak ada yang perlu ditulis,
+        // pending dibuang; selain itu payload TERBARU menggantikan. Keduanya dijurnal (dalam jatah episode).
+        const kembali = jejak === e.jejak;
+        if (jatah) {
+          e.jurnalGagal++;
+          this.catat({ kejadian: "kuota_henti_plafon", ...payload });
+          if (!kembali) this.catat({ kejadian: "kuota_audit_gagal", audit: "henti_plafon" });
+        }
+        this.auditTertunda = kembali ? null : { payload, jejak };
+      } else if (this.audit("henti_plafon", payload, { jurnalGagal: jatah })) {
+        e.baris++;
+        e.jejak = jejak;
+      } else {
+        if (jatah) e.jurnalGagal++;
+        this.auditTertunda = { payload, jejak };
+      }
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
     } finally {

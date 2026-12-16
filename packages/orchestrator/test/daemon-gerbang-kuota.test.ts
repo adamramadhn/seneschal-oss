@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BARIS_HENTI_PLAFON_MAKS,
   type BacaanKuota,
@@ -1052,6 +1052,292 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
     expect(baris(d).map((a) => a.gagal)).toEqual([2, 1, 0]);
   });
 
+  it("hasil dihentikan berubah (gagal sama) → baris baru: henti berhasil sebagian lalu berhasil lebih banyak tetap diaudit", async () => {
+    const d = dunia({ berjalan: 2 });
+    const hasil = [
+      { dihentikan: 0, gagal: 1 },
+      { dihentikan: 0, gagal: 1 },
+      { dihentikan: 1, gagal: 1 },
+    ];
+    let i = 0;
+    const g = d.buat({ hentikanSemua: async () => hasil[i++] as (typeof hasil)[number] });
+    for (let n = 0; n < hasil.length; n++) await lintasan(d, g, 90);
+    expect(baris(d).map((a) => [a.jumlah, a.gagal])).toEqual([
+      [0, 1],
+      [1, 1],
+    ]);
+  });
+
+  it("tulis audit awal episode gagal → dicoba lagi lintasan berikut; sesudah berhasil tak ada baris ganda", async () => {
+    const d = dunia({ berjalan: 1 });
+    const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: 1 }) });
+    const tulis = vi.spyOn(d.status, "catatAuditKuota");
+    tulis.mockImplementationOnce(() => {
+      throw new Error("DB terkunci");
+    });
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(0);
+    expect(d.catatan).toContainEqual({ kejadian: "kuota_audit_gagal", audit: "henti_plafon" });
+    await lintasan(d, g, 90); // dicoba ulang: berhasil
+    expect(baris(d)).toHaveLength(1);
+    await lintasan(d, g, 90);
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(1);
+    expect(baris(d)[0]).toMatchObject({ gagal: 1, utilisasi: 90 });
+  });
+
+  it("audit awal gagal ditulis, henti berhasil, lintasan berikut n=0 → retry tetap jalan, akhirnya tepat SATU baris", async () => {
+    const d = dunia({ berjalan: 2 });
+    const g = d.buat();
+    const tulis = vi.spyOn(d.status, "catatAuditKuota");
+    tulis.mockImplementationOnce(() => {
+      throw new Error("DB terkunci");
+    });
+    await lintasan(d, g, 90); // 2 sesi dihentikan, audit gagal
+    expect(d.henti.n).toBe(1);
+    expect(baris(d)).toHaveLength(0);
+    await lintasan(d, g, 90); // n = 0 sekarang: retry audit tertunda berhasil
+    expect(baris(d)).toHaveLength(1);
+    await lintasan(d, g, 90);
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(1);
+    expect(baris(d)[0]).toMatchObject({ jumlah: 2, gagal: 0 });
+  });
+
+  describe("audit tertunda (DB tulis gagal): tanpa banjir journal, dibuang saat episode berakhir, payload TERBARU", () => {
+    const hitung = (d: ReturnType<typeof dunia>, k: string) =>
+      d.catatan.filter((c) => c.kejadian === k).length;
+
+    it("DB mati 5 lintasan: kuota_henti_plafon dan kuota_audit_gagal masing-masing SEKALI; DB pulih → 1 baris tanpa journal ganda", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      const tulis = vi.spyOn(d.status, "catatAuditKuota");
+      tulis.mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let i = 0; i < 5; i++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(1);
+      expect(hitung(d, "kuota_audit_gagal")).toBe(1);
+      tulis.mockRestore();
+      await lintasan(d, g, 90);
+      expect(baris(d)).toHaveLength(1);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(1);
+    });
+
+    it("lewat resetsAt (jendela baru) → payload tertunda dibuang, tak ditulis ke jendela baru", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+        throw new Error("DB terkunci");
+      });
+      await lintasan(d, g, 90);
+      d.maju(4 * 86_400_000);
+      d.tulis(90, 0, d.sekarang() / 1000 + 86_400);
+      await g.pantau(true);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    it("bacaan < plafon membuang payload tertunda: kembali ≥ plafon (n=0) tak menulis baris lama", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+        throw new Error("DB terkunci");
+      });
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 70);
+      await lintasan(d, g, 90);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    it("DB mati sepanjang episode, hasil 0/1 → 1/1: SETIAP hasil punya baris journal sendiri (+ galat), tanpa baris DB", async () => {
+      const d = dunia({ berjalan: 1 });
+      const hasil = [
+        { dihentikan: 0, gagal: 1 },
+        { dihentikan: 1, gagal: 1 },
+      ];
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => hasil[Math.min(i++, hasil.length - 1)] as (typeof hasil)[number],
+      });
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let n = 0; n < 6; n++) await lintasan(d, g, 90);
+      const j = d.catatan.filter((c) => c.kejadian === "kuota_henti_plafon");
+      expect(j.map((c) => [c.jumlah, c.gagal])).toEqual([
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(hitung(d, "kuota_audit_gagal")).toBe(2);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    /** Dunia dengan urutan hasil henti per lintasan + saklar DB; `hidup()` mengembalikan DB yang menulis sungguhan. */
+    const skenario = (urutan: [number, number][]) => {
+      const d = dunia({ berjalan: 1 });
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => {
+          const [dihentikan, gagal] = urutan[Math.min(i++, urutan.length - 1)] as [number, number];
+          return { dihentikan, gagal };
+        },
+      });
+      const asli = d.status.catatAuditKuota.bind(d.status);
+      let mati = false;
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation((x) => {
+        if (mati) throw new Error("DB mati");
+        asli(x);
+      });
+      return {
+        d,
+        g,
+        mati: (v: boolean) => {
+          mati = v;
+        },
+      };
+    };
+    const jurnal = (d: ReturnType<typeof dunia>) =>
+      d.catatan.filter((c) => c.kejadian === "kuota_henti_plafon").map((c) => [c.jumlah, c.gagal]);
+    const barisDb = (d: ReturnType<typeof dunia>) => baris(d).map((a) => [a.jumlah, a.gagal]);
+
+    it("A (tertulis) → B (DB mati) → A: journal [A,B,A]; kembali ke hasil tertulis → B dibuang, DB pulih tanpa baris tambahan", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      await lintasan(d, g, 90); // A tertulis
+      mati(true);
+      await lintasan(d, g, 90); // B tertunda
+      await lintasan(d, g, 90); // kembali ke A
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([[0, 1]]);
+    });
+
+    it("A → B → A → B dengan DB mati: journal [A,B,A,B]; DB pulih → baris terakhir = hasil nyata terakhir (B), tak ada baris basi", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+        [1, 1],
+      ]);
+      await lintasan(d, g, 90);
+      mati(true);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+        [1, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(d.catatan).toContainEqual(expect.objectContaining({ kejadian: "kuota_audit_pulih" }));
+    });
+
+    it("A → B → A, A tak pernah tertulis (DB mati sejak awal): hasil terakhir A yang tertulis saat pulih; journal [A,B,A]", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(true);
+      for (let n = 0; n < 3; n++) await lintasan(d, g, 90);
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([[0, 1]]);
+    });
+
+    it("DB gagal berselang-seling dengan hasil berubah tiap lintasan: per episode ≤ 2×MAKS kuota_henti_plafon dan ≤ MAKS kuota_audit_gagal", async () => {
+      const d = dunia({ berjalan: 1 });
+      let k = 0;
+      const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: ++k }) });
+      const asli = d.status.catatAuditKuota.bind(d.status);
+      let c = 0;
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation((x) => {
+        c++;
+        if (c % 2 === 1) throw new Error("DB sela");
+        asli(x);
+      });
+      for (let n = 0; n < 60; n++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBeLessThanOrEqual(2 * BARIS_HENTI_PLAFON_MAKS);
+      expect(hitung(d, "kuota_audit_gagal")).toBeLessThanOrEqual(BARIS_HENTI_PLAFON_MAKS);
+      expect(baris(d).length).toBeLessThanOrEqual(BARIS_HENTI_PLAFON_MAKS);
+    });
+
+    it("batas journal per episode saat DB mati: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris kuota_henti_plafon", async () => {
+      const d = dunia({ berjalan: 1 });
+      let k = 0;
+      const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: ++k }) });
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let n = 0; n < BARIS_HENTI_PLAFON_MAKS + 8; n++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(BARIS_HENTI_PLAFON_MAKS);
+    });
+
+    it("pembuangan tepat di resetsAt: pada now == akhir episode payload tertunda dibuang; 1 dtk sebelumnya masih ditulis", async () => {
+      const bawah = async (tambahMs: number) => {
+        const d = dunia({ berjalan: 2 });
+        const g = d.buat();
+        vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+          throw new Error("DB terkunci");
+        });
+        await lintasan(d, g, 90);
+        // Bacaan dibuat sah (dibaca = sekarang) dengan resetsAt tetap; jam dimajukan ke batas.
+        d.maju(RESET_S * 1000 - d.sekarang() + tambahMs);
+        d.tulis(90, 0, RESET_S + 3 * 86_400);
+        await g.pantau(true);
+        return baris(d).length;
+      };
+      expect(await bawah(-1000)).toBe(1);
+      expect(await bawah(0)).toBe(0);
+    });
+
+    it("retry gagal + hasil henti baru: TIDAK menulis di lintasan yang sama; sesudah pulih yang tertulis payload TERBARU", async () => {
+      const d = dunia({ berjalan: 1 });
+      const hasil = [
+        { dihentikan: 0, gagal: 1 },
+        { dihentikan: 1, gagal: 1 },
+      ];
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => hasil[Math.min(i++, hasil.length - 1)] as (typeof hasil)[number],
+      });
+      const tulis = vi.spyOn(d.status, "catatAuditKuota");
+      tulis.mockImplementationOnce(() => {
+        throw new Error("1");
+      });
+      tulis.mockImplementationOnce(() => {
+        throw new Error("2");
+      });
+      await lintasan(d, g, 90); // gagal tulis (payload 0/1 tertunda)
+      await lintasan(d, g, 90); // retry gagal; hasil baru 1/1 menggantikan, tak ditulis di lintasan ini
+      expect(baris(d)).toHaveLength(0);
+      await lintasan(d, g, 90); // DB pulih: payload terbaru tertulis
+      expect(baris(d)).toHaveLength(1);
+      expect(baris(d)[0]).toMatchObject({ jumlah: 1, gagal: 1 });
+    });
+  });
+
   it("batas keras per episode: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris, henti tetap dicoba", async () => {
     const d = dunia({ berjalan: 1 });
     let percobaan = 0;
@@ -1170,6 +1456,37 @@ describe("GerbangKuota: umur bacaan untuk MEMULAI sesi 5 menit; pemantau tetap m
     await d.g.pantau();
     expect(d.baca.n).toBe(2);
     expect(d.henti.n).toBe(1);
+  });
+});
+
+describe("GerbangKuota: konstanta waktu dipaku (mutasi nilai harus tertangkap)", () => {
+  it("M7: JEDA_PROBE_MIN_MS = 10 menit tepat; probe berikut tertunda pada 10 menit − 1 dtk dan jalan pada 10 menit", async () => {
+    expect(JEDA_PROBE_MIN_MS).toBe(10 * MENIT);
+    const d = dunia();
+    d.probe.efek = () => void d.tulis(10, 100);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    d.maju(10 * MENIT - 1000);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    d.maju(1000);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(2);
+  });
+
+  it("M24: UMUR_MULAI_MS = 5 menit tepat; bacaan 5 menit persis masih cukup untuk memulai (tanpa probe), 5 menit + 1 ms tidak", async () => {
+    expect(UMUR_MULAI_MS).toBe(5 * MENIT);
+    const d = dunia();
+    d.tulis(20, 5 * MENIT);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: true });
+    expect(d.probe.n).toBe(0);
+    const e = dunia();
+    e.tulis(20, 5 * MENIT + 1);
+    expect(await e.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
+    expect(e.probe.n).toBe(1);
   });
 });
 
