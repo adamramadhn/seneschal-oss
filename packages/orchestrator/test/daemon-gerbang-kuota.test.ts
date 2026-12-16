@@ -1172,6 +1172,117 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
       expect(baris(d)).toHaveLength(0);
     });
 
+    /** Dunia dengan urutan hasil henti per lintasan + saklar DB; `hidup()` mengembalikan DB yang menulis sungguhan. */
+    const skenario = (urutan: [number, number][]) => {
+      const d = dunia({ berjalan: 1 });
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => {
+          const [dihentikan, gagal] = urutan[Math.min(i++, urutan.length - 1)] as [number, number];
+          return { dihentikan, gagal };
+        },
+      });
+      const asli = d.status.catatAuditKuota.bind(d.status);
+      let mati = false;
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation((x) => {
+        if (mati) throw new Error("DB mati");
+        asli(x);
+      });
+      return {
+        d,
+        g,
+        mati: (v: boolean) => {
+          mati = v;
+        },
+      };
+    };
+    const jurnal = (d: ReturnType<typeof dunia>) =>
+      d.catatan.filter((c) => c.kejadian === "kuota_henti_plafon").map((c) => [c.jumlah, c.gagal]);
+    const barisDb = (d: ReturnType<typeof dunia>) => baris(d).map((a) => [a.jumlah, a.gagal]);
+
+    it("A (tertulis) → B (DB mati) → A: journal [A,B,A]; kembali ke hasil tertulis → B dibuang, DB pulih tanpa baris tambahan", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      await lintasan(d, g, 90); // A tertulis
+      mati(true);
+      await lintasan(d, g, 90); // B tertunda
+      await lintasan(d, g, 90); // kembali ke A
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([[0, 1]]);
+    });
+
+    it("A → B → A → B dengan DB mati: journal [A,B,A,B]; DB pulih → baris terakhir = hasil nyata terakhir (B), tak ada baris basi", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+        [1, 1],
+      ]);
+      await lintasan(d, g, 90);
+      mati(true);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 90);
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+        [1, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(d.catatan).toContainEqual(expect.objectContaining({ kejadian: "kuota_audit_pulih" }));
+    });
+
+    it("A → B → A, A tak pernah tertulis (DB mati sejak awal): hasil terakhir A yang tertulis saat pulih; journal [A,B,A]", async () => {
+      const { d, g, mati } = skenario([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(true);
+      for (let n = 0; n < 3; n++) await lintasan(d, g, 90);
+      expect(jurnal(d)).toEqual([
+        [0, 1],
+        [1, 1],
+        [0, 1],
+      ]);
+      mati(false);
+      await lintasan(d, g, 90);
+      expect(barisDb(d)).toEqual([[0, 1]]);
+    });
+
+    it("DB gagal berselang-seling dengan hasil berubah tiap lintasan: per episode ≤ 2×MAKS kuota_henti_plafon dan ≤ MAKS kuota_audit_gagal", async () => {
+      const d = dunia({ berjalan: 1 });
+      let k = 0;
+      const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: ++k }) });
+      const asli = d.status.catatAuditKuota.bind(d.status);
+      let c = 0;
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementation((x) => {
+        c++;
+        if (c % 2 === 1) throw new Error("DB sela");
+        asli(x);
+      });
+      for (let n = 0; n < 60; n++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBeLessThanOrEqual(2 * BARIS_HENTI_PLAFON_MAKS);
+      expect(hitung(d, "kuota_audit_gagal")).toBeLessThanOrEqual(BARIS_HENTI_PLAFON_MAKS);
+      expect(baris(d).length).toBeLessThanOrEqual(BARIS_HENTI_PLAFON_MAKS);
+    });
+
     it("batas journal per episode saat DB mati: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris kuota_henti_plafon", async () => {
       const d = dunia({ berjalan: 1 });
       let k = 0;
