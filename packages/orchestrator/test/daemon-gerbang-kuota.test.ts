@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BARIS_HENTI_PLAFON_MAKS,
   type BacaanKuota,
@@ -1052,6 +1052,40 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
     expect(baris(d).map((a) => a.gagal)).toEqual([2, 1, 0]);
   });
 
+  it("hasil dihentikan berubah (gagal sama) → baris baru: henti berhasil sebagian lalu berhasil lebih banyak tetap diaudit", async () => {
+    const d = dunia({ berjalan: 2 });
+    const hasil = [
+      { dihentikan: 0, gagal: 1 },
+      { dihentikan: 0, gagal: 1 },
+      { dihentikan: 1, gagal: 1 },
+    ];
+    let i = 0;
+    const g = d.buat({ hentikanSemua: async () => hasil[i++] as (typeof hasil)[number] });
+    for (let n = 0; n < hasil.length; n++) await lintasan(d, g, 90);
+    expect(baris(d).map((a) => [a.jumlah, a.gagal])).toEqual([
+      [0, 1],
+      [1, 1],
+    ]);
+  });
+
+  it("tulis audit awal episode gagal → dicoba lagi lintasan berikut; sesudah berhasil tak ada baris ganda", async () => {
+    const d = dunia({ berjalan: 1 });
+    const g = d.buat({ hentikanSemua: async () => ({ dihentikan: 0, gagal: 1 }) });
+    const tulis = vi.spyOn(d.status, "catatAuditKuota");
+    tulis.mockImplementationOnce(() => {
+      throw new Error("DB terkunci");
+    });
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(0);
+    expect(d.catatan).toContainEqual({ kejadian: "kuota_audit_gagal", audit: "henti_plafon" });
+    await lintasan(d, g, 90); // dicoba ulang: berhasil
+    expect(baris(d)).toHaveLength(1);
+    await lintasan(d, g, 90);
+    await lintasan(d, g, 90);
+    expect(baris(d)).toHaveLength(1);
+    expect(baris(d)[0]).toMatchObject({ gagal: 1, utilisasi: 90 });
+  });
+
   it("batas keras per episode: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris, henti tetap dicoba", async () => {
     const d = dunia({ berjalan: 1 });
     let percobaan = 0;
@@ -1170,6 +1204,37 @@ describe("GerbangKuota: umur bacaan untuk MEMULAI sesi 5 menit; pemantau tetap m
     await d.g.pantau();
     expect(d.baca.n).toBe(2);
     expect(d.henti.n).toBe(1);
+  });
+});
+
+describe("GerbangKuota: konstanta waktu dipaku (mutasi nilai harus tertangkap)", () => {
+  it("M7: JEDA_PROBE_MIN_MS = 10 menit tepat; probe berikut tertunda pada 10 menit − 1 dtk dan jalan pada 10 menit", async () => {
+    expect(JEDA_PROBE_MIN_MS).toBe(10 * MENIT);
+    const d = dunia();
+    d.probe.efek = () => void d.tulis(10, 100);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    d.maju(10 * MENIT - 1000);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(1);
+    d.maju(1000);
+    d.tulis(10, BASI_MS);
+    await d.g.gerbangMulai();
+    expect(d.probe.n).toBe(2);
+  });
+
+  it("M24: UMUR_MULAI_MS = 5 menit tepat; bacaan 5 menit persis masih cukup untuk memulai (tanpa probe), 5 menit + 1 ms tidak", async () => {
+    expect(UMUR_MULAI_MS).toBe(5 * MENIT);
+    const d = dunia();
+    d.tulis(20, 5 * MENIT);
+    expect(await d.g.gerbangMulai()).toEqual({ boleh: true });
+    expect(d.probe.n).toBe(0);
+    const e = dunia();
+    e.tulis(20, 5 * MENIT + 1);
+    expect(await e.g.gerbangMulai()).toEqual({ boleh: false, sebab: "KUOTA_TAK_TERBACA" });
+    expect(e.probe.n).toBe(1);
   });
 });
 

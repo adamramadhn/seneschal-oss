@@ -111,7 +111,8 @@ export class GerbangKuota {
   private sedangHenti = false;
   /**
    * Episode plafon (memori; restart = satu baris tambahan itu wajar): audit `henti_plafon` ditulis saat episode mulai
-   * dan hanya saat hasilnya berubah material (`jejak`: jumlah gagal + galat daftar), maks `BARIS_HENTI_PLAFON_MAKS`.
+   * dan hanya saat hasilnya berubah material (`jejak`: jumlah dihentikan + gagal + galat daftar), maks `BARIS_HENTI_PLAFON_MAKS`.
+   * Episode/hitungan baris dicatat HANYA bila baris audit benar-benar tertulis: gagal tulis → dicoba lagi lintasan berikut.
    * Berakhir oleh bacaan < plafon atau lewat `resetsAt` bacaan pembuka.
    */
   private episodePlafon: { akhirMs: number; baris: number; jejak: string } | null = null;
@@ -159,7 +160,10 @@ export class GerbangKuota {
     } catch {}
   }
 
-  /** Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang. */
+  /**
+   * Audit DB + baris journal (`catat({kejadian})`); gagal tulis audit dicatat, tak mematikan gerbang.
+   * Mengembalikan `true` hanya bila baris DB benar-benar tertulis (pemanggil yang perlu mencoba ulang memakainya).
+   */
   private audit(
     kejadian: KejadianAuditKuota,
     d: {
@@ -170,12 +174,14 @@ export class GerbangKuota {
       gagal?: number;
       sebab?: string;
     },
-  ): void {
+  ): boolean {
     this.catat({ kejadian: `kuota_${kejadian}`, ...d });
     try {
       this.o.status.catatAuditKuota({ kejadian, ...d });
+      return true;
     } catch {
       this.catat({ kejadian: "kuota_audit_gagal", audit: kejadian });
+      return false;
     }
   }
 
@@ -379,17 +385,23 @@ export class GerbangKuota {
       }
       // Retry henti tiap lintasan, tetapi audit sekali per episode + saat hasil berubah material (anti-banjir).
       if (this.episodePlafon && now >= this.episodePlafon.akhirMs) this.episodePlafon = null;
-      const jejak = `${h.gagal}|${h.galatDaftar === true}`;
+      const jejak = `${h.dihentikan}|${h.gagal}|${h.galatDaftar === true}`;
       const e = this.episodePlafon;
       if (e && (e.jejak === jejak || e.baris >= BARIS_HENTI_PLAFON_MAKS)) return;
-      this.episodePlafon = { akhirMs: e?.akhirMs ?? resetsAtMs, baris: (e?.baris ?? 0) + 1, jejak };
-      this.audit("henti_plafon", {
+      const tertulis = this.audit("henti_plafon", {
         utilisasi: persen,
         baru: this.o.plafon,
         jumlah: h.dihentikan,
         gagal: h.gagal,
         ...(h.galatDaftar && { sebab: "daftar_unit_gagal" }),
       });
+      // Gagal tulis: episode/jejak TAK dicatat, sehingga lintasan berikut mencoba lagi (tanpa baris ganda bila sukses).
+      if (tertulis)
+        this.episodePlafon = {
+          akhirMs: e?.akhirMs ?? resetsAtMs,
+          baris: (e?.baris ?? 0) + 1,
+          jejak,
+        };
     } catch {
       this.catat({ kejadian: "kuota_henti_plafon_gagal" });
     } finally {

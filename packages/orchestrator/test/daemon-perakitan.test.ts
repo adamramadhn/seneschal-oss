@@ -667,9 +667,8 @@ describe("seneschal daemon dengan perakitan produksi", () => {
           timpa: {
             unit: {
               daftarUnitAktif: async () => {
-                // Hanya panggilan gerbang probe yang gagal (rekonstruksi slot siklus tetap membaca daftar).
-                if (kasus === "daftar_gagal" && new Error().stack?.includes("slotProbeBebas"))
-                  throw new Error("systemctl tak tersedia");
+                // Perilaku, bukan jejak tumpukan: daftar unit gagal dibaca di SETIAP panggilan.
+                if (kasus === "daftar_gagal") throw new Error("systemctl tak tersedia");
                 return [];
               },
             },
@@ -834,6 +833,45 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       expect(dihentikan).toContain(`p1:${UUID_A}`);
       expect(st.daftarAuditKuota(20).find((a) => a.kejadian === "henti_plafon")).toMatchObject({
         jumlah: 1, // hanya sesi kerja
+        gagal: 0,
+      });
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("M30: perencana NYATA di slot plan (bukan probe) tetap dihitung sebagai sesi berjalan pada utilisasi ≥ plafon", async () => {
+    const l = lingkungan(["pwa"]);
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    const dihentikan: string[] = [];
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        // Bacaan segar di atas plafon: tak ada probe (tak perlu), hanya unit perencana nyata yang aktif.
+        bacaKuota: () => ({
+          utilisasi: 0.95,
+          resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+          status: null,
+          dibaca: Date.now(),
+        }),
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        penghenti: { hentikan: async (slot, id) => void dihentikan.push(`${slot}:${id}`) },
+        timpa: {
+          unit: { daftarUnitAktif: async () => [`seneschal-sesi-plan@${UUID_A}.service`] },
+          kirimCairn: (async () => []) as Apa,
+        },
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      await (r.siklus as Apa).langkah();
+      expect(dihentikan).toEqual([`plan:${UUID_A}`]);
+      expect(st.daftarAuditKuota(20).find((a) => a.kejadian === "henti_plafon")).toMatchObject({
+        jumlah: 1, // perencana nyata dihitung; hanya sesi probe yang dikecualikan
         gagal: 0,
       });
     } finally {
