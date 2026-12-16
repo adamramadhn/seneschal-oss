@@ -674,22 +674,29 @@ produksi, dan kuota project membuat satu sesi penuh tidak memengaruhi sesi lain.
   bukan titik mount XFS (tidak pernah menulis sesi ke root fs bila mount gagal).
 - **Siklus hidup pohon sesi (`sesi/<id>`).** Daemon memakai satu giliran per sesi (`lanjut: false`; putaran
   perbaikan = sesi baru), jadi sesi yang sudah selesai tak pernah di-`--resume`. Pohon diakhiri di dua jalur
-  (`src/daemon/pohon.ts`), keduanya best effort, tak pernah menggagalkan alur, dan memakai `masuk/akhir` +
-  `start` yang sama dengan probe (`akhiriPohonSesi`, mutex slot proses + slot wajib kosong menurut systemd):
+  (`src/daemon/pohon.ts`), keduanya best effort dan tak pernah menggagalkan alur. Pohon yang sudah dikunci pra
+  (ada `akar/<slot>/<id>`) diakhiri dengan `masuk/akhir` + `start` yang sama dengan probe (`akhiriPohonSesi`:
+  mutex slot proses + slot wajib kosong menurut systemd). Pohon yang tak pernah dikunci pra (tak ada
+  `akar/<slot>/<id>`, masih milik daemon; mis. giliran DIJEDA/DIBATALKAN/MASUK_GAGAL) dihapus langsung di bawah
+  mutex slot, tanpa menjalankan pra penuh (salin bundle/clone/deps) hanya untuk menghapus.
   1. **Sesudah alur sesi selesai** (pekerja/reviewer/perencana): `SiklusDaemon` memanggil hook sesudah SELURUH
      alur selesai (bundle di `keluar/` sudah diterima dan dihapus, stream/status sudah dibaca) dan selagi sesi
      masih terdaftar berjalan, jadi slot tak dipakai ulang di tengah akhir. Hanya bila status mencatat sesi
-     SELESAI di slot itu dan `keluar/hasil.bundle` tak tertinggal. Tanpa jalur ini pohon pekerja (cache deps
-     ±200 MiB) menumpuk sampai kuota XFS slot penuh (`ENOSPC`).
-  2. **Sapuan** saat daemon start (latar, tak menahan start) lalu tiap 10 menit: pohon `sesi/<uuid>` yang
-     (a) tercatat selesai ≥ 10 menit (≥ 24 jam bila `keluar/hasil.bundle` masih ada), atau (b) tak dikenal
-     status dan lebih tua dari 24 jam (sisa crash). TIDAK PERNAH menyentuh sesi yang belum selesai menurut
-     status, sesi berjalan di proses ini, atau sesi yang unit `seneschal-sesi-*@<id>` masih termuat. Maks 4 akhir per
-     sapuan, terlama dulu; pohon tanpa `akar/<slot>/<id>` (pra belum pernah mengunci, milik daemon) dihapus
-     langsung. Daftar unit tak terbaca → sapuan dilewati.
-  Jejak di journal (tanpa rahasia): `pohon_sesi_diakhiri` (`sumber` `setelah_sesi`|`sapuan`, `slot`, `sesi`,
-  `hasil` `diakhiri`|`slot_sibuk`|`gagal`), `pohon_sesi_sapuan` (ringkasan), `pohon_sesi_sapuan_galat`.
-  `.hapus-*` (penghapusan terputus) tetap bukan bagian sapuan ini.
+     selesai (hasil apa pun) di slot itu dan `keluar/hasil.bundle` tak tertinggal. Tanpa jalur ini pohon pekerja
+     (cache deps ±200 MiB) menumpuk sampai kuota XFS slot penuh (`ENOSPC`).
+  2. **Sapuan** saat daemon start (latar, tak menahan start) lalu tiap 10 menit, untuk direktori asli
+     `sesi/<uuid>` (symlink diabaikan) yang: (a) tercatat selesai (hasil apa pun) ≥ 10 menit (≥ 24 jam bila
+     `keluar/hasil.bundle` masih ada); (b) tak dikenal status dan lebih tua dari 24 jam (sisa crash/probe); atau
+     (c) tercatat belum selesai tetapi dimulai > 24 jam lalu, tanpa unit dan bukan sesi berjalan (sisa crash
+     daemon). TIDAK PERNAH menyentuh sesi berjalan di proses ini, slot yang dipegang sesi berjalan (termasuk yang
+     masih bersiap tanpa unit, dan probe di `plan`), atau sesi yang punya unit sesi aktif/activating/deactivating.
+     Maks 4 akhir per sapuan, terlama dulu; hasil `slot_sibuk` tak memakan batas dan tak dicatat per pohon;
+     pohon yang gagal di-backoff per sesi di memori (10 menit, berlipat, plafon 6 jam). Daftar unit tak
+     terbaca → sapuan dilewati.
+  Jejak di journal (tanpa rahasia): `pohon_sesi_diakhiri` (`sumber` `setelah_sesi`|`sapuan`, `sebab`
+  `selesai`|`yatim`|`terputus`, `slot`, `sesi`, `hasil` `diakhiri`|`gagal`; jalur 1 juga `slot_sibuk`),
+  `pohon_sesi_sapuan` (ringkasan), `pohon_sesi_sapuan_galat`. `.hapus-*` (penghapusan terputus) tetap bukan
+  bagian sapuan ini.
 
 ## Pemeriksa peer produksi (J1, J4): spesifikasi, MS1a-lanjutan
 

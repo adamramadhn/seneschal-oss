@@ -529,6 +529,12 @@ export async function akhiriPohonSesi(o: OpsiAkhiriPohonSesi): Promise<HasilAkhi
     if (slotSibuk.has(o.slot)) return "slot_sibuk";
     slotSibuk.add(o.slot);
     try {
+      // Tak pernah dikunci pra (tak ada `akar/<slot>/<id>`): pohon masih milik daemon, tak perlu pra penuh
+      // (salin bundle/clone/deps) hanya untuk dihapus; hapus langsung di bawah mutex slot.
+      if (!existsSync(join(spool, "akar", o.slot, o.sesi))) {
+        rmSync(dir, { recursive: true, force: true });
+        return existsSync(dir) ? "gagal" : "diakhiri";
+      }
       const kueri = o.systemctl ?? pelaksanaSystemctl();
       const job = o.systemctl ?? pelaksanaSystemctl(undefined, BATAS_SYSTEMCTL_JOB_MS);
       const jam = o.jam ?? Date.now;
@@ -541,7 +547,8 @@ export async function akhiriPohonSesi(o: OpsiAkhiriPohonSesi): Promise<HasilAkhi
       if (s.kode !== 0) {
         // Klien dibunuh/timeout: job mungkin tetap jalan → hentikan agar tak ada unit tanpa pengawas.
         if (s.kode === null) await job(["--no-ask-password", "stop", "--", unit]).catch(() => {});
-        return "gagal";
+        // Pasca bisa sudah menghapus pohon walau `start` melapor gagal: periksa sebelum menyebut gagal.
+        return existsSync(dir) ? "gagal" : "diakhiri";
       }
       const akhir = jam() + TUNGGU_AKHIR_MS;
       for (;;) {

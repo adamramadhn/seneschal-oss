@@ -563,6 +563,16 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           return false;
         }
       };
+      // Probe berjalan di slot `plan` tanpa terdaftar di siklus: sapuan pohon melewati slot itu selama probe.
+      let probeBerjalan = false;
+      const probeDicatat = (f: () => Promise<void>) => async () => {
+        probeBerjalan = true;
+        try {
+          await f();
+        } finally {
+          probeBerjalan = false;
+        }
+      };
       const gerbangKuota = new GerbangKuota({
         baca,
         jam: () => Date.now(),
@@ -571,17 +581,19 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         slotProbeBebas,
         status,
         anggaran: new PenghitungProbe(k.statusDir, kp.probePerHari),
-        probe: pelaksanaProbe({
-          peluncur: peluncurProbe,
-          dirLog,
-          cwd: cwdNetral,
-          idSesi: () => {
-            const id = randomUUID();
-            idProbe.add(id);
-            return id;
-          },
-          catat,
-        }),
+        probe: probeDicatat(
+          pelaksanaProbe({
+            peluncur: peluncurProbe,
+            dirLog,
+            cwd: cwdNetral,
+            idSesi: () => {
+              const id = randomUUID();
+              idProbe.add(id);
+              return id;
+            },
+            catat,
+          }),
+        ),
         jumlahBerjalan,
         hentikanSemua,
         catat,
@@ -700,12 +712,19 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           // Sapuan pohon sesi yang tak diakhiri alur biasa (daemon crash, akhir gagal): sekali saat start
           // (latar, tak menahan start) lalu berkala. Galat tak pernah menjatuhkan daemon.
           let sapuJalan = false;
+          const gagalSampai = new Map<string, { n: number; sampaiMs: number }>();
           const sapuPohon = () => {
             if (!pohonAktif || sapuJalan) return;
             sapuJalan = true;
             sapuPohonSesi({
               ...konfigPohon,
+              gagalSampai,
               hidup: () => new Set(s.berjalan().map((b) => b.sesi)),
+              slotHidup: () =>
+                new Set<string>([
+                  ...s.berjalan().map((b) => b.slot),
+                  ...(probeBerjalan ? ["plan"] : []),
+                ]),
               unitAktif: () => new SumberUnitSystemd(o.systemctlPohon).daftarUnitAktif(),
             })
               .catch(() => catat({ kejadian: "pohon_sesi_sapuan_galat" }))

@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -53,6 +61,8 @@ function lingkungan() {
       bundle?: boolean;
       akar?: boolean;
       umurDir?: number;
+      /** Umur sejak sesi dimulai (ms); bawaan 200 jam. */
+      mulai?: number;
     } = {},
   ) => {
     const sesi = randomUUID();
@@ -62,7 +72,7 @@ function lingkungan() {
       mkdirSync(join(spool, "akar", slot, sesi, "keluar"), { recursive: true });
     if (o.bundle) writeFileSync(join(spool, "akar", slot, sesi, "keluar", NAMA_BUNDLE_KELUAR), "x");
     if (o.tercatat !== false) {
-      t = SEKARANG - 200 * JAM;
+      t = SEKARANG - (o.mulai ?? 200 * JAM);
       status.mulaiSesi({ sesi, task: "T-1", jenis: "pekerja", slot, putaran: 0 });
       if (o.selesai !== null && o.selesai !== undefined) {
         t = SEKARANG - o.selesai;
@@ -75,8 +85,10 @@ function lingkungan() {
     }
     return sesi;
   };
+  const gagalSampai = new Map<string, { n: number; sampaiMs: number }>();
   return {
     k,
+    gagalSampai,
     pohon,
     panggilan,
     log,
@@ -88,10 +100,15 @@ function lingkungan() {
   };
 }
 
-const sapu = (l: ReturnType<typeof lingkungan>, o: { hidup?: string[]; unit?: string[] } = {}) =>
+const sapu = (
+  l: ReturnType<typeof lingkungan>,
+  o: { hidup?: string[]; unit?: string[]; slotHidup?: string[] } = {},
+) =>
   sapuPohonSesi({
     ...l.k,
+    gagalSampai: l.gagalSampai,
     hidup: () => new Set(o.hidup ?? []),
+    slotHidup: () => new Set(o.slotHidup ?? []),
     unitAktif: async () => o.unit ?? [],
   });
 
@@ -183,9 +200,9 @@ describe("sapuPohonSesi (jalur 2: daemon start / berkala)", () => {
     });
   });
 
-  it("pohon sesi HIDUP tak disentuh: belum selesai di status, ada di sesi berjalan, atau unit termuat", async () => {
+  it("pohon sesi HIDUP tak disentuh: baru dimulai (belum selesai), ada di sesi berjalan, atau unit aktif", async () => {
     const l = lingkungan();
-    const belum = l.pohon({ selesai: null });
+    const belum = l.pohon({ selesai: null, mulai: 2 * JAM });
     const berjalan = l.pohon({ selesai: 10 * JAM });
     const unit = l.pohon({ selesai: 10 * JAM, akar: true });
     const h = await sapu(l, {
@@ -272,13 +289,97 @@ describe("sapuPohonSesi (jalur 2: daemon start / berkala)", () => {
     expect(await sapu(l)).toMatchObject({ gagal: 2 });
   });
 
-  it("slot_sibuk → ditunda (pohon tetap), bukan gagal", async () => {
+  it("slot_sibuk → ditunda (pohon tetap), bukan gagal, tak dicatat per pohon, tak memakan batas", async () => {
     const l = lingkungan();
-    const sesi = l.pohon({ selesai: 10 * JAM });
+    const sibuk = l.pohon({ selesai: 10 * JAM });
     l.setHasil("slot_sibuk");
     const h = await sapu(l);
     expect(h).toMatchObject({ diakhiri: 0, ditunda: 1, gagal: 0 });
-    expect(existsSync(join(l.spool, "sesi", sesi))).toBe(true);
+    expect(existsSync(join(l.spool, "sesi", sibuk))).toBe(true);
+    expect(l.log).toEqual([]);
+    // Banyak pohon sibuk di slot lain tak menghalangi pohon sesudahnya (batas hanya untuk yang dicoba).
+    const l2 = lingkungan();
+    const slotSibukSet = new Set<Slot>(["p1"]);
+    const sibuk2 = Array.from({ length: MAKS_AKHIR_PER_SAPUAN + 2 }, () =>
+      l2.pohon({ selesai: 20 * JAM, slot: "p1" }),
+    );
+    const bebas = l2.pohon({ selesai: JAM, slot: "p2" });
+    const k2 = {
+      ...l2.k,
+      akhiri: async (slot: Slot, sesi: string) => {
+        if (slotSibukSet.has(slot)) return "slot_sibuk" as const;
+        rmSync(join(l2.spool, "sesi", sesi), { recursive: true, force: true });
+        return "diakhiri" as const;
+      },
+    };
+    const h2 = await sapuPohonSesi({ ...k2, hidup: () => new Set(), unitAktif: async () => [] });
+    expect(h2.diakhiri).toBe(1);
+    expect(existsSync(join(l2.spool, "sesi", bebas))).toBe(false);
+    for (const x of sibuk2) expect(existsSync(join(l2.spool, "sesi", x))).toBe(true);
+  });
+
+  it("pohon yang selalu gagal (terlama) tak memblokir yang lain dan di-backoff: tak diulang/dicatat tiap sapuan", async () => {
+    const l = lingkungan();
+    const macet = l.pohon({ selesai: 50 * JAM });
+    const lain = Array.from({ length: MAKS_AKHIR_PER_SAPUAN + 1 }, () => l.pohon({ selesai: JAM }));
+    const akhiriAsli = l.k.akhiri;
+    l.k.akhiri = async (slot, sesi) => {
+      if (sesi !== macet) return akhiriAsli(slot, sesi);
+      l.panggilan.push({ slot, sesi });
+      return "gagal";
+    };
+    // Pohon macet tertua dicoba lebih dulu (mtime), memakan satu jatah.
+    const a = await sapu(l);
+    expect(a).toMatchObject({ diakhiri: MAKS_AKHIR_PER_SAPUAN - 1, gagal: 1 });
+    const b = await sapu(l);
+    expect(b.diakhiri).toBe(2);
+    expect(l.panggilan.filter((p) => p.sesi === macet)).toHaveLength(1); // backoff: tak dicoba lagi
+    expect(l.log.filter((x) => x.sesi === macet)).toHaveLength(1);
+    expect(existsSync(join(l.spool, "sesi", macet))).toBe(true);
+    for (const x of lain) expect(existsSync(join(l.spool, "sesi", x))).toBe(false);
+    // Sesudah backoff lewat, dicoba lagi.
+    const l2 = l.gagalSampai.get(macet);
+    expect(l2?.n).toBe(1);
+    l.gagalSampai.set(macet, { n: 1, sampaiMs: SEKARANG - 1 });
+    await sapu(l);
+    expect(l.panggilan.filter((p) => p.sesi === macet)).toHaveLength(2);
+    expect(l.gagalSampai.get(macet)?.n).toBe(2);
+  });
+
+  it("slot dipegang sesi yang masih bersiap (tanpa unit/mutex) → dilewati, tak dihitung batas; slot lain tetap disapu", async () => {
+    const l = lingkungan();
+    const diP1 = l.pohon({ selesai: 10 * JAM, slot: "p1" });
+    const diP2 = l.pohon({ selesai: 10 * JAM, slot: "p2" });
+    const h = await sapu(l, { slotHidup: ["p1"] });
+    expect(l.panggilan).toEqual([{ slot: "p2", sesi: diP2 }]);
+    expect(h.diakhiri).toBe(1);
+    expect(existsSync(join(l.spool, "sesi", diP1))).toBe(true);
+  });
+
+  it("sisa crash: sesi belum selesai tanpa unit, bukan sesi berjalan, dimulai > 24 jam → diakhiri (sebab terputus); < 24 jam tidak", async () => {
+    const l = lingkungan();
+    const tua = l.pohon({ selesai: null, mulai: UMUR_TAK_PASTI_MS + JAM, slot: "p2" });
+    const muda = l.pohon({ selesai: null, mulai: UMUR_TAK_PASTI_MS - JAM });
+    const berjalan = l.pohon({ selesai: null, mulai: 50 * JAM });
+    const dgnUnit = l.pohon({ selesai: null, mulai: 50 * JAM, akar: true });
+    await sapu(l, { hidup: [berjalan], unit: [`seneschal-sesi-p1@${dgnUnit}.service`] });
+    expect(l.panggilan).toEqual([{ slot: "p2", sesi: tua }]);
+    expect(l.log).toContainEqual(expect.objectContaining({ sebab: "terputus", sesi: tua }));
+    for (const x of [muda, berjalan, dgnUnit])
+      expect(existsSync(join(l.spool, "sesi", x))).toBe(true);
+  });
+
+  it("symlink bernama UUID di sesi/ tak diikuti dan tak disentuh", async () => {
+    const l = lingkungan();
+    const sasaran = join(l.spool, "sasaran");
+    mkdirSync(join(sasaran, "masuk"), { recursive: true });
+    const sesi = randomUUID();
+    symlinkSync(sasaran, join(l.spool, "sesi", sesi));
+    l.status.mulaiSesi({ sesi, task: "T-1", jenis: "pekerja", slot: "p1", putaran: 0 });
+    const h = await sapu(l);
+    expect(h.diperiksa).toBe(0);
+    expect(l.panggilan).toEqual([]);
+    expect(existsSync(join(sasaran, "masuk"))).toBe(true);
   });
 
   it("entri bukan UUID (mis. .hapus-*) dan berkas biasa diabaikan; sesi/ kosong → tanpa catatan", async () => {

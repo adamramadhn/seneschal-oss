@@ -25,6 +25,9 @@ export const UMUR_TAK_PASTI_MS = 24 * 3_600_000;
 export const MAKS_AKHIR_PER_SAPUAN = 4;
 /** Interval sapuan berkala. */
 export const INTERVAL_SAPU_POHON_MS = 10 * 60_000;
+/** Backoff sesudah gagal: dasar × 2^(n-1), plafon 6 jam. */
+export const BACKOFF_POHON_MS = 10 * 60_000;
+const PLAFON_BACKOFF_POHON_MS = 6 * 3_600_000;
 
 type Catat = (k: Record<string, unknown>) => void;
 
@@ -90,6 +93,13 @@ export async function akhiriPohonSetelahSesi(
 export interface KonfigSapuPohon extends KonfigPohon {
   /** Sesi yang sedang berjalan di proses ini (`SiklusDaemon.berjalan()`). */
   hidup: () => ReadonlySet<string>;
+  /**
+   * Slot yang dipegang sesi berjalan proses ini (`SiklusDaemon.berjalan()`), termasuk yang masih bersiap
+   * (bundle/clone, belum ada unit, mutex slot belum terpasang): pohon di slot itu dilewati (tak dihitung batas).
+   */
+  slotHidup?: () => ReadonlySet<string>;
+  /** Backoff per sesi sesudah gagal (memori; dibagi antar sapuan agar pohon macet tak diulang tiap sapuan). */
+  gagalSampai?: Map<string, { n: number; sampaiMs: number }>;
   /** Unit sesi yang termuat/aktif menurut systemd (`SumberUnitSystemd.daftarUnitAktif`); gagal = sapuan dilewati. */
   unitAktif: () => Promise<readonly string[]>;
   maks?: number;
@@ -103,17 +113,22 @@ export interface HasilSapuPohon {
 }
 
 /**
- * Jalur 2: sapuan pohon `sesi/<uuid>`. Pohon DIAKHIRI hanya bila: tak ada di sesi berjalan proses ini; tak
- * ada unit sesi termuat untuknya; dan salah satu dari (a) status mencatat sesi SELESAI cukup lama
- * (`UMUR_SELESAI_MIN_MS`, atau `UMUR_TAK_PASTI_MS` bila bundle keluaran masih ada), atau (b) sesi tak dikenal
- * status dan pohonnya lebih tua dari `UMUR_TAK_PASTI_MS` (sisa crash/probe). Sesi tercatat BELUM selesai tak
- * pernah disentuh. Pohon tanpa `akar/<slot>/<id>` (pra belum pernah mengunci) milik daemon sendiri → dihapus
- * langsung; selainnya lewat `masuk/akhir` + start (`k.akhiri`). Dibatasi `maks` akhir per sapuan, terlama dulu.
+ * Jalur 2: sapuan pohon `sesi/<uuid>` (hanya direktori asli; symlink/berkas diabaikan). Pohon DIAKHIRI hanya
+ * bila: tak ada di sesi berjalan proses ini dan slotnya tak dipegang sesi berjalan (yang masih bersiap, belum
+ * punya unit/mutex); tak ada unit sesi aktif/activating/deactivating untuknya; dan salah satu dari
+ * (a) status mencatat sesi selesai (hasil apa pun) cukup lama (`UMUR_SELESAI_MIN_MS`, atau `UMUR_TAK_PASTI_MS`
+ * bila bundle keluaran masih ada); (b) sesi tak dikenal status dan pohonnya lebih tua dari `UMUR_TAK_PASTI_MS`
+ * (sisa crash/probe); (c) sesi tercatat BELUM selesai tetapi dimulai lebih dari `UMUR_TAK_PASTI_MS` lalu
+ * (sisa crash daemon; tanpa unit, bukan sesi berjalan, dan daemon tak pernah `--resume` id itu). Pohon tanpa
+ * `akar/<slot>/<id>` (pra belum pernah mengunci, milik daemon) dihapus langsung; selainnya lewat
+ * `masuk/akhir` + start (`k.akhiri`). Dibatasi `maks` akhir per sapuan (terlama dulu); `slot_sibuk` tak
+ * dihitung batas dan tak dicatat per pohon; gagal → backoff per sesi (`gagalSampai`).
  */
 export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon> {
   const hasil: HasilSapuPohon = { diperiksa: 0, diakhiri: 0, ditunda: 0, gagal: 0 };
   const jam = k.jam ?? Date.now;
   const maks = k.maks ?? MAKS_AKHIR_PER_SAPUAN;
+  const gagalSampai = k.gagalSampai ?? new Map<string, { n: number; sampaiMs: number }>();
   const dirSesi = join(k.spool, "sesi");
   let nama: { id: string; mtimeMs: number }[];
   let unit: readonly string[];
@@ -136,6 +151,11 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
     return hasil;
   }
   const hidup = k.hidup();
+  const slotHidup = k.slotHidup?.() ?? new Set<string>();
+  const sekarang = jam();
+  // Entri backoff untuk pohon yang sudah hilang dibuang (peta tak tumbuh tanpa batas).
+  const ada = new Set(nama.map((n) => n.id));
+  for (const id of gagalSampai.keys()) if (!ada.has(id)) gagalSampai.delete(id);
   let percobaan = 0;
   for (const { id, mtimeMs } of nama) {
     if (percobaan >= maks) {
@@ -145,34 +165,51 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
     hasil.diperiksa++;
     try {
       if (hidup.has(id) || unit.some((u) => u.endsWith(`@${id}.service`))) continue;
+      if ((gagalSampai.get(id)?.sampaiMs ?? 0) > sekarang) continue;
       const r = k.status.sesiDenganId(id);
-      if (r && r.selesaiMs === null) continue; // belum selesai menurut status: milik alur/pemulihan
-      const sekarang = jam();
       let slot: Slot | undefined;
-      let sebab: "selesai" | "yatim";
-      let umurMin: number;
+      let sebab: "selesai" | "yatim" | "terputus";
       if (r) {
         slot = (SLOT as readonly string[]).includes(r.slot) ? (r.slot as Slot) : undefined;
         if (!slot) continue;
-        sebab = "selesai";
-        umurMin = keluarBelumDiambil(k.spool, slot, id) ? UMUR_TAK_PASTI_MS : UMUR_SELESAI_MIN_MS;
-        if (sekarang - (r.selesaiMs as number) < umurMin) continue;
+        if (r.selesaiMs === null) {
+          sebab = "terputus";
+          if (sekarang - r.mulaiMs < UMUR_TAK_PASTI_MS) continue;
+        } else {
+          sebab = "selesai";
+          const umurMin = keluarBelumDiambil(k.spool, slot, id)
+            ? UMUR_TAK_PASTI_MS
+            : UMUR_SELESAI_MIN_MS;
+          if (sekarang - r.selesaiMs < umurMin) continue;
+        }
       } else {
         sebab = "yatim";
         if (sekarang - mtimeMs < UMUR_TAK_PASTI_MS) continue;
         slot = SLOT.find((s) => existsSync(join(k.spool, "akar", s, id)));
       }
-      percobaan++;
+      if (slot !== undefined && slotHidup.has(slot)) continue; // slot dipegang sesi yang masih bersiap
       let h: HasilAkhiriPohon;
       if (slot === undefined) {
-        // Tak pernah dikunci pra: pohon masih milik daemon, hapus langsung.
+        // Tak pernah dikunci pra dan slot tak diketahui: pohon milik daemon, hapus langsung.
+        percobaan++;
         rmSync(join(dirSesi, id), { recursive: true, force: true });
         h = existsSync(join(dirSesi, id)) ? "gagal" : "diakhiri";
-      } else h = await k.akhiri(slot, id);
-      if (h === "diakhiri") hasil.diakhiri++;
-      else if (h === "gagal") hasil.gagal++;
-      else if (h === "slot_sibuk") hasil.ditunda++;
-      if (h !== "tidak_ada")
+      } else {
+        h = await k.akhiri(slot, id);
+        if (h !== "slot_sibuk") percobaan++;
+      }
+      if (h === "diakhiri") {
+        hasil.diakhiri++;
+        gagalSampai.delete(id);
+      } else if (h === "gagal") {
+        hasil.gagal++;
+        const n = (gagalSampai.get(id)?.n ?? 0) + 1;
+        gagalSampai.set(id, {
+          n,
+          sampaiMs: sekarang + Math.min(BACKOFF_POHON_MS * 2 ** (n - 1), PLAFON_BACKOFF_POHON_MS),
+        });
+      } else if (h === "slot_sibuk") hasil.ditunda++;
+      if (h === "diakhiri" || h === "gagal")
         catatAman(k.catat, {
           kejadian: "pohon_sesi_diakhiri",
           sumber: "sapuan",

@@ -1161,6 +1161,7 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       })(k, kred, { env: ENV, catat: (x) => void log.push(x) })(st);
       for (const id of [UUID, sesiLain]) {
         mkdirSync(join(l.spool, "sesi", id, "masuk"), { recursive: true });
+        mkdirSync(join(l.spool, "akar", "p1", id), { recursive: true }); // pernah dikunci pra
         st.mulaiSesi({ sesi: id, task: "T-5", jenis: "pekerja", slot: "p1", putaran: 0 });
       }
       st.selesaiSesi(UUID, "SELESAI");
