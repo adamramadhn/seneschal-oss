@@ -14,7 +14,14 @@ import * as v from "./validasi.js";
  * sudah ATAU mungkin sudah merged (state tak diketahui): pemilik memeriksa GitHub sebelum bertindak.
  */
 export interface Alarm {
-  kirim(a: { repo: string; task: string; kode: string; pascaMerge: boolean }): Promise<void>;
+  kirim(a: {
+    repo: string;
+    /** Repo milik baris alur bila beda dari `repo` terkonfigurasi (mis. `ALUR_REPO_LAIN`). */
+    repoAlur?: string;
+    task: string;
+    kode: string;
+    pascaMerge: boolean;
+  }): Promise<void>;
 }
 
 /** PR + head yang di-review menurut catatan daemon (M5a2; satu-satunya sumber sebelum MC2). `null` = tak merge. */

@@ -586,6 +586,53 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
     expect(d.status.alur("T-92")).toMatchObject({ fase: "berhenti", kode: "HALTED:CAIRN_HALTED" });
   });
 
+  it("penjaga repo: baris repo LAIN di fase ci/pemilik/antre tak disentuh (walau Cairn punya item merged repo ini, task sama)", async () => {
+    let item: Apa[] = [];
+    const d = await dunia({
+      antrean: (asli) =>
+        Object.assign(Object.create(asli), {
+          daftar: async () => [...(await asli.daftar()), ...item],
+        }),
+    });
+    const LAIN = "adamramadhn/lain-oss";
+    const head = "a".repeat(40);
+    const urut: Record<string, Apa[]> = {
+      "T-93": [{ jenis: "pr", pr: 7, head }],
+      "T-94": [
+        { jenis: "pr", pr: 7, head },
+        { jenis: "ci_hijau", head },
+        { jenis: "putusan", head, putusan: "aman" },
+      ],
+      "T-95": [
+        { jenis: "pr", pr: 7, head },
+        { jenis: "ci_hijau", head },
+        { jenis: "putusan", head, putusan: "aman" },
+        { jenis: "antre" },
+      ],
+    };
+    for (const [t, ps] of Object.entries(urut)) {
+      d.status.mulaiAlur(t, LAIN);
+      for (const x of ps) d.status.terapkanAlur(t, x);
+    }
+    const fase = (t: string) => d.status.alur(t)?.fase;
+    expect(["T-93", "T-94", "T-95"].map(fase)).toEqual(["ci", "pemilik", "antre"]);
+    item = ["T-93", "T-94", "T-95"].map((t, i) => ({
+      task: t,
+      repo: REPO,
+      status: "merged",
+      urutan: i + 1,
+      diperbarui: "x",
+    }));
+    const awal = ["T-93", "T-94", "T-95"].map((t) => JSON.stringify(d.status.alur(t)));
+    await d.putar();
+    await d.putar();
+    expect(["T-93", "T-94", "T-95"].map((t) => JSON.stringify(d.status.alur(t)))).toEqual(awal);
+    expect(d.status.sesiTask("T-93")).toEqual([]);
+    // Satu alarm per task (bukan tiap siklus), memuat repo baris.
+    expect(d.alarm.filter((a) => a.kode === "ALUR_REPO_LAIN")).toHaveLength(3);
+    expect(d.alarm[0]).toMatchObject({ kode: "ALUR_REPO_LAIN", repoAlur: LAIN });
+  });
+
   it("#90 S3: perbaikan dari gerbang (KP-2 tak dinamai) → brief putaran berikutnya memuat kode + penjelasan gerbang", async () => {
     const d = await dunia({ rencana: { ...RENCANA, kriteria: ["fitur ada", "fitur kedua ada"] } });
     const task = await d.siapTask();

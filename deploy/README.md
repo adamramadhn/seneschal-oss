@@ -1872,6 +1872,20 @@ echo "MUNDUR M5b $MODE OK" | tee -a /root/seneschal-m5b-mundur.log
 )
 ```
 
+### Runbook alarm `ALUR_REPO_LAIN`
+
+- **Arti:** tabel alur di status daemon berisi baris untuk repo yang BUKAN `SENESCHAL_REPO` (mis. baris lama
+  pra-migrasi). Daemon hanya memproses alur repo terkonfigurasi di semua fase, jadi baris itu dilewati dan
+  tidak pernah dihapus. Jurnal memuat `alur_repo_lain_dilewati` (task, repo baris) dan alarm membawa `repoAlur`;
+  keduanya muncul sekali per task per proses (restart mengulanginya).
+- **Seharusnya tidak terjadi:** instalasi baru hanya mengelola repo `-oss`. Muncul berarti status daemon
+  diwarisi dari instalasi lama atau `SENESCHAL_REPO` diubah.
+- **Penyelesaian:** (1) pastikan `SENESCHAL_REPO` memang repo yang dikehendaki. (2) Bila baris itu sisa lama,
+  batalkan task-nya di Cairn: bila task itu bertanda repo terkonfigurasi, daemon (`hentikanDibatalkan`)
+  menghentikan baris lamanya pada siklus berikut; selain itu baris tak berbahaya (hanya dilewati) dan pemilik
+  memutuskan: biarkan, atau jalankan daemon terpisah untuk repo itu. Jangan menyunting
+  basis data status secara manual.
+
 ### Pembaruan kode daemon: PWA v3 `arahan` (skema status aditif)
 
 Tanpa perubahan unit, tmpfiles, polkit, env, atau token: kode daemon dipasang seperti pembaruan kode lain (m4 → m5

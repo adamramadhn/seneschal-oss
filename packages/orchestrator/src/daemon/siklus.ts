@@ -537,7 +537,13 @@ export class SiklusDaemon {
         this.repoLainDicatat.add(a.task);
         this.catat({ kejadian: "alur_repo_lain_dilewati", task: a.task, repo: a.repo });
         void this.k.alarm
-          .kirim({ repo: this.k.repo, task: a.task, kode: "ALUR_REPO_LAIN", pascaMerge: false })
+          .kirim({
+            repo: this.k.repo,
+            repoAlur: a.repo,
+            task: a.task,
+            kode: "ALUR_REPO_LAIN",
+            pascaMerge: false,
+          })
           .catch(() => {});
       }
     return semua.filter((a) => a.repo === this.k.repo);
