@@ -34,8 +34,7 @@ const TES = POLA_TES.map((p) => kompilasiGlob(p) as Glob);
 const KODE = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const POLA_CI_BAWAAN = KODE.flatMap((x) => [`**/*.test.${x}`, `**/*.spec.${x}`]);
 export const POLA_TES_CI: ReadonlyMap<string, readonly string[]> = new Map([
-  ["adamramadhn/seneschal", Object.freeze(["packages/*/test/**/*.test.ts"])],
-  // Nama baru sesudah repo dipindah (publik): sama persis. hermes-client(-oss) memakai bawaan.
+  // hermes-client-oss memakai bawaan.
   ["adamramadhn/seneschal-oss", Object.freeze(["packages/*/test/**/*.test.ts"])],
 ]);
 const CI = new Map(

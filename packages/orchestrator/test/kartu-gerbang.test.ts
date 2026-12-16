@@ -24,7 +24,7 @@ const cairn = (p: string) =>
 const { buatApp } = await cairn("http/app.ts");
 const { Ledger } = await cairn("service/ledger.ts");
 
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const X = "a".repeat(40);
 const MAIN = "b".repeat(40);
 const M = "c".repeat(40);
@@ -322,7 +322,7 @@ describe("gerbangM3c: butir 1, 4, 5, 6 dengan Cairn asli", () => {
     const p2 = d.l.projects.create(d.AGENT, {
       nama: "h",
       tujuan: "y",
-      repo: "adamramadhn/hermes-client",
+      repo: "adamramadhn/hermes-client-oss",
     });
     const t2 = d.l.tasks.create(d.AGENT, { project: p2.id, judul: "t" }).id;
     expect((await d.nilai(d.fakta(t2))).approval).toEqual(gagal("TASK_REPO_BEDA"));
@@ -397,7 +397,7 @@ describe("gerbangM3c: lolos PENUH butir 1–8 (#77 S4, prasyarat W4)", () => {
       baseRefName: "main",
       headRefName: `seneschal/${t}`,
       headRefOid: X,
-      headRepository: { name: "seneschal" },
+      headRepository: { name: "seneschal-oss" },
       headRepositoryOwner: { login: "adamramadhn" },
     };
     const h = await jalankanGerbang(d.g, d.fakta(t, { metadata }), 5000);
@@ -638,9 +638,9 @@ describe("#61: kunci memo diff memuat repo", () => {
       ujungMain: MAIN,
     });
     await jalankanGerbang(g, f(REPO), 5000, ["sensitif", "todo"]);
-    cari = "adamramadhn/hermes-client";
+    cari = "adamramadhn/hermes-client-oss";
     await jalankanGerbang(g, f(cari), 5000, ["sensitif", "todo"]);
     await jalankanGerbang(g, f(cari), 5000, ["sensitif"]);
-    expect(dipanggil).toEqual([REPO, "adamramadhn/hermes-client"]);
+    expect(dipanggil).toEqual([REPO, "adamramadhn/hermes-client-oss"]);
   });
 });

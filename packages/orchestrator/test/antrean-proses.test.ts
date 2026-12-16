@@ -24,7 +24,7 @@ import { commit, dirBaru, g } from "./git/helpers.js";
 // biome-ignore lint/suspicious/noExplicitAny: palsu
 type Apa = any;
 
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const HEAD = "a".repeat(40);
 const MAIN = "b".repeat(40);
 const MERGE = "c".repeat(40);
@@ -116,7 +116,7 @@ function dunia(o: Apa = {}) {
     baseRefName: s.merged ? s.base : "main",
     headRefName: "seneschal/T-12",
     headRefOid: s.headKini,
-    headRepository: { name: "seneschal" },
+    headRepository: { name: "seneschal-oss" },
     headRepositoryOwner: { login: "adamramadhn" },
     mergedBy: s.merged ? { login: s.mergedBy } : null,
     mergeCommit: s.merged ? { oid: MERGE } : null,

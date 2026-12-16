@@ -29,7 +29,7 @@ const { Ledger } = await cairn("service/ledger.ts");
 
 const SHA = "a".repeat(40);
 const BASIS = "b".repeat(40);
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const REVIEW = { sesi: "sesi-rev", hash_brief: "h".repeat(64), sha: SHA };
 const CI = [{ nama: "test", run: 10, attempt: 1, job: 3 }];
 const entri = (path: string, o: Partial<EntriDiff> = {}): EntriDiff => ({

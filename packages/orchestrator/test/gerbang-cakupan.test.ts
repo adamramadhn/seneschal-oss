@@ -513,7 +513,7 @@ describe("review r3 #45", () => {
         lolos: false,
         kode: "FAKTA_TIDAK_VALID",
       });
-      expect(berkasSensitif(f, { repo: "adamramadhn/seneschal" })).toEqual({
+      expect(berkasSensitif(f, { repo: "adamramadhn/seneschal-oss" })).toEqual({
         ok: false,
         kode: "FAKTA_TIDAK_VALID",
       });
@@ -540,9 +540,9 @@ describe("review r4 #45", () => {
       kode: "UKURAN_LEBIH",
       takTerhitung: ["src/latin1.ts"],
     });
-    expect(berkasSensitif(f, { repo: "adamramadhn/seneschal" })).toMatchObject({ ok: true });
+    expect(berkasSensitif(f, { repo: "adamramadhn/seneschal-oss" })).toMatchObject({ ok: true });
     expect(
-      (berkasSensitif(f, { repo: "adamramadhn/seneschal" }) as { berkas: string[] }).berkas,
+      (berkasSensitif(f, { repo: "adamramadhn/seneschal-oss" }) as { berkas: string[] }).berkas,
     ).toContain("src/latin1.ts");
   });
 

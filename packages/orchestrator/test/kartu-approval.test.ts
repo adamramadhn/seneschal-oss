@@ -517,8 +517,8 @@ describe("buktiCI (M3c): bukti job wajib hanya bila CI hijau", () => {
       run_attempt: 1,
       status: "completed",
       head_sha: SHA,
-      repository: { full_name: "adamramadhn/seneschal" },
-      head_repository: { full_name: "adamramadhn/seneschal" },
+      repository: { full_name: "adamramadhn/seneschal-oss" },
+      head_repository: { full_name: "adamramadhn/seneschal-oss" },
       head_branch: "seneschal/T-5",
       pull_requests: [{ number: 7, base: { ref: "main" }, head: { ref: "seneschal/T-5" } }],
       ...o,
@@ -527,7 +527,7 @@ describe("buktiCI (M3c): bukti job wajib hanya bila CI hijau", () => {
   });
   const m = (o: Apa = {}) => ({
     sha: SHA,
-    repo: "adamramadhn/seneschal",
+    repo: "adamramadhn/seneschal-oss",
     pr: 7,
     task: "T-5",
     wajib: ["test"],
@@ -570,7 +570,11 @@ describe("#58 W1 dengan data Cairn ASLI: approval decided lalu task mundur", () 
     const AGENT = { peran: "agent", pelaku: "uji" };
     const SYSTEM = { peran: "system", pelaku: "uji" };
     const OWNER = { peran: "owner", pelaku: "uji" };
-    const p = l.projects.create(AGENT, { nama: "x", tujuan: "y", repo: "adamramadhn/seneschal" });
+    const p = l.projects.create(AGENT, {
+      nama: "x",
+      tujuan: "y",
+      repo: "adamramadhn/seneschal-oss",
+    });
     const buat = (t: string) => {
       for (const jenis of ["spec", "kontrak"]) {
         const kartu = { keputusan: "x", ...(jenis === "kontrak" && { cakupan: CAK }) };

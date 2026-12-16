@@ -13,7 +13,7 @@ import { daftarkanPeluncurSandbox, jalankanSandbox } from "../src/reviewer/sandb
 // biome-ignore lint/suspicious/noExplicitAny: masukan rusak
 type Apa = any;
 
-const SEN = "adamramadhn/seneschal";
+const SEN = "adamramadhn/seneschal-oss";
 const KODE_TERUJI = new Set<string>();
 const nilai = (x: unknown, repo = SEN) => {
   const h = validasiRencana(x, repo);

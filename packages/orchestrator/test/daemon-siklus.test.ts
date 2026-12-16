@@ -51,7 +51,7 @@ const TOKEN = {
   system: "system-token-0123456789abcdef012345678",
   agent: "agent-token-0123456789abcdef0123456789",
 };
-const REPO = "adamramadhn/seneschal";
+const REPO = "adamramadhn/seneschal-oss";
 const AKUN = "seneschal-bot";
 const PEKERJA = join(dirname(fileURLToPath(import.meta.url)), "pekerja-palsu.mjs");
 const RENCANA = {
@@ -94,7 +94,7 @@ function githubPalsu(asal: string, mirror: string, ci: { gagal: boolean }) {
         baseRefName: "main",
         headRefName: `seneschal/${task}`,
         headRefOid: kepala(task),
-        headRepository: { name: "seneschal" },
+        headRepository: { name: "seneschal-oss" },
         headRepositoryOwner: { login: "adamramadhn" },
         mergedBy: m ? { login: AKUN } : null,
         mergeCommit: m ? { oid: m.oid } : null,
@@ -424,6 +424,22 @@ describe("SiklusDaemon (M5a2): perencana → kartu → pekerja → bundle → CI
     await d.putus(apr);
     await d.putar();
     expect(d.status.alur(task)).toMatchObject({ fase: "ci", pr: 7 });
+  });
+
+  it("penjaga repo: alur milik repo LAIN tak dijadwalkan, dicatat sekali, tak dihapus; alur repo sendiri tetap jalan", async () => {
+    const d = await dunia();
+    const task = await d.siapTask();
+    d.status.mulaiAlur(task, REPO);
+    d.status.mulaiAlur("T-99", "adamramadhn/lain-oss");
+    await d.putar();
+    await d.putar();
+    expect(d.status.alur("T-99")).toMatchObject({ fase: "pekerja", repo: "adamramadhn/lain-oss" });
+    expect(d.status.sesiTask("T-99")).toEqual([]);
+    expect(d.log.filter((x) => x.kejadian === "alur_repo_lain_dilewati")).toEqual([
+      expect.objectContaining({ task: "T-99", repo: "adamramadhn/lain-oss" }),
+    ]);
+    expect(d.alarm).toEqual([]);
+    expect(d.status.alur(task)?.fase).not.toBe("pekerja"); // alur repo sendiri tetap berjalan
   });
 
   it("pilot M7: mirror instalasi baru KOSONG → perencana & pekerja menyegarkan main dulu (bukan BASIS_GAGAL)", async () => {

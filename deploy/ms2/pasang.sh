@@ -105,7 +105,7 @@ t4() {
 # 404 (token tak lebih luas dari K5).
 cek_izin_github() {
   cek_repo_lain
-  for r in seneschal hermes-client; do
+  for r in seneschal-oss hermes-client-oss; do
     # Tanpa check-runs: Checks:read tak tersedia untuk fine-grained PAT (403); gerbang CI memakai Actions API.
     for j in "" /commits/HEAD "/pulls?per_page=1" "/actions/runs?head_sha=$SHA&per_page=1" /commits/HEAD/status; do
       k=$(gh_kode "$1" "repos/adamramadhn/$r$j")
@@ -113,7 +113,7 @@ cek_izin_github() {
     done
   done
   k=$(gh_kode "$1" "repos/$SENESCHAL_CEK_REPO_LAIN")
-  [ "$k" = 404 ] || gagal "token GitHub menjangkau repo di luar seneschal/hermes-client (repo privat lain: $k, harus 404)"
+  [ "$k" = 404 ] || gagal "token GitHub menjangkau repo di luar seneschal-oss/hermes-client-oss (repo privat lain: $k, harus 404)"
 }
 
 # [<salinan OAuth> <salinan GitHub>] di /root, root 0600, atau [--dari <direktori> <user>] (orkestrator:

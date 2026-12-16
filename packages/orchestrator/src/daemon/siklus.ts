@@ -197,6 +197,8 @@ export class SiklusDaemon {
   private lajuDialarm = false;
   /** `jedaLajuSampai` yang sudah dicatat (log sekali per jeda, bukan tiap tick). */
   private jedaDicatat = 0;
+  /** Task yang alurnya milik repo LAIN dan sudah dicatat dilewati (log sekali per task, bukan tiap tick). */
+  private readonly repoLainDicatat = new Set<string>();
   private readonly jam: () => number;
   private readonly cairn;
   private readonly unit: SumberUnit;
@@ -541,9 +543,19 @@ export class SiklusDaemon {
       ["pekerja", "pekerja"],
       ["review", "reviewer"],
     ] as const)
-      for (const a of this.k.status.daftarAlur(fase))
+      for (const a of this.k.status.daftarAlur(fase)) {
+        // Penjaga repo: hanya alur milik repo terkonfigurasi yang dijadwalkan; sisanya dilewati (dicatat
+        // sekali, tidak dihapus, tidak membuat daemon gagal).
+        if (a.repo !== this.k.repo) {
+          if (!this.repoLainDicatat.has(a.task)) {
+            this.repoLainDicatat.add(a.task);
+            this.catat({ kejadian: "alur_repo_lain_dilewati", task: a.task, repo: a.repo });
+          }
+          continue;
+        }
         if (!(await this.specMenunggu(a.task)))
           alurSiap.push(siap(a.task, jenis, a.urutan, a.masukMs));
+      }
     const perencana: TaskSiap[] = [];
     for (const id of this.k.status.permintaanBaru()) {
       const p = this.k.status.permintaan(id);

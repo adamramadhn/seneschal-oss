@@ -213,7 +213,9 @@ case "$*" in *${LAIN}*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac`,
     const bin2 = stub("gh", "exit 0");
     const r2 = izin(env, bin2);
     expect(r2.status).toBe(99);
-    expect(r2.out).toMatch(/^GAGAL: token GitHub menjangkau repo di luar seneschal\/hermes-client/);
+    expect(r2.out).toMatch(
+      /^GAGAL: token GitHub menjangkau repo di luar seneschal-oss\/hermes-client-oss/,
+    );
     expect(r2.out).not.toContain(LAIN);
   });
 });
