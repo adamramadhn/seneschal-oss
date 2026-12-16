@@ -678,12 +678,17 @@ produksi, dan kuota project membuat satu sesi penuh tidak memengaruhi sesi lain.
   (ada `akar/<slot>/<id>`) diakhiri dengan `masuk/akhir` + `start` yang sama dengan probe (`akhiriPohonSesi`:
   mutex slot proses + slot wajib kosong menurut systemd). Pohon yang tak pernah dikunci pra (tak ada
   `akar/<slot>/<id>`, masih milik daemon; mis. giliran DIJEDA/DIBATALKAN/MASUK_GAGAL) dihapus langsung di bawah
-  mutex slot, tanpa menjalankan pra penuh (salin bundle/clone/deps) hanya untuk menghapus.
+  mutex slot (hanya bila pohon milik uid daemon dan tak ada `akar` di slot mana pun), tanpa menjalankan pra
+  penuh (salin bundle/clone/deps) hanya untuk menghapus. Sebelum `masuk/akhir` ditulis pada pohon terkunci,
+  `masuk/deps.json`, `basis.bundle`, `review.bundle` milik daemon dibuang (helper pra menoleransi yang hilang)
+  agar akhir tak memicu pembangunan deps/penyalinan bundle. Slot yang dipegang akhir pohon terlihat oleh
+  penjadwal dan probe sebagai terisi, dan unit akhir tak dihitung sebagai sesi berjalan di audit `henti_plafon`.
   1. **Sesudah alur sesi selesai** (pekerja/reviewer/perencana): `SiklusDaemon` memanggil hook sesudah SELURUH
-     alur selesai (bundle di `keluar/` sudah diterima dan dihapus, stream/status sudah dibaca) dan selagi sesi
-     masih terdaftar berjalan, jadi slot tak dipakai ulang di tengah akhir. Hanya bila status mencatat sesi
-     selesai (hasil apa pun) di slot itu dan `keluar/hasil.bundle` tak tertinggal. Tanpa jalur ini pohon pekerja
-     (cache deps ±200 MiB) menumpuk sampai kuota XFS slot penuh (`ENOSPC`).
+     alur selesai (bundle keluaran sudah diterima dan stream/status sudah dibaca; `keluar/` milik slot, jadi
+     `hasil.bundle` biasanya tertinggal dan tak dijadikan syarat di sini) dan selagi sesi masih terdaftar
+     berjalan, jadi slot tak dipakai ulang di tengah akhir. Hanya bila status mencatat sesi selesai (hasil apa
+     pun) di slot itu. Tanpa jalur ini pohon pekerja (cache deps ±200 MiB) menumpuk sampai kuota XFS slot
+     penuh (`ENOSPC`).
   2. **Sapuan** saat daemon start (latar, tak menahan start) lalu tiap 10 menit, untuk direktori asli
      `sesi/<uuid>` (symlink diabaikan) yang: (a) tercatat selesai (hasil apa pun) ≥ 10 menit (≥ 24 jam bila
      `keluar/hasil.bundle` masih ada); (b) tak dikenal status dan lebih tua dari 24 jam (sisa crash/probe); atau
@@ -691,8 +696,8 @@ produksi, dan kuota project membuat satu sesi penuh tidak memengaruhi sesi lain.
      daemon). TIDAK PERNAH menyentuh sesi berjalan di proses ini, slot yang dipegang sesi berjalan (termasuk yang
      masih bersiap tanpa unit, dan probe di `plan`), atau sesi yang punya unit sesi aktif/activating/deactivating.
      Maks 4 akhir per sapuan, terlama dulu; hasil `slot_sibuk` tak memakan batas dan tak dicatat per pohon;
-     pohon yang gagal di-backoff per sesi di memori (10 menit, berlipat, plafon 6 jam). Daftar unit tak
-     terbaca → sapuan dilewati.
+     pohon yang gagal di-backoff per sesi di memori (10 menit, berlipat, plafon 6 jam). Penjaga (sesi/slot berjalan, daftar
+     unit) dibaca ulang sebelum tiap pohon. Daftar unit tak terbaca → sapuan dilewati.
   Jejak di journal (tanpa rahasia): `pohon_sesi_diakhiri` (`sumber` `setelah_sesi`|`sapuan`, `sebab`
   `selesai`|`yatim`|`terputus`, `slot`, `sesi`, `hasil` `diakhiri`|`gagal`; jalur 1 juga `slot_sibuk`),
   `pohon_sesi_sapuan` (ringkasan), `pohon_sesi_sapuan_galat`. `.hapus-*` (penghapusan terputus) tetap bukan
@@ -1926,10 +1931,10 @@ jadi perencana menyusun rencana dari repo (`main` + AGENTS.md/README) dan teks a
 - **Sumber kotak yatim** (MS1b-5): `akar/<slot>/<id>` tanpa `sesi/<id>` (pasca tak bisa membaca `akhir`)
   tertinggal sampai sapuan M5a3; tak bisa disalahgunakan (milik root, slot tetap).
 - **Kuota per slot, bukan per sesi** (§4.5 menyebut per direktori sesi). Project id = slot; satu sesi per
-  slot, jadi efeknya sama selama sesi selesai diakhiri. Pohon sesi yang tak diakhiri (kini diakhiri daemon sesudah sesi selesai dan disapu berkala,
-  lihat "Siklus hidup pohon sesi") dan sisa `.hapus-*` (penghapusan yang terputus) tetap memakan kuota slot itu sampai **sapuan
-  M5a3**: rekonsiliasi menulis `masuk/akhir` + start untuk pohon tanpa sesi hidup, dan `.hapus-*` dihapus
-  oleh unit pembersih root yang ditambahkan M5a3 (helper sesi tidak menyapunya). Isi `masuk/` kini ikut
+  slot, jadi efeknya sama selama sesi selesai diakhiri. Pohon sesi kini diakhiri daemon sesudah sesi selesai dan
+  disapu berkala (lihat "Siklus hidup pohon sesi"), sehingga hanya sisa yang gagal diakhiri (dengan backoff)
+  yang masih memakan kuota slot. Yang BELUM ditangani: `.hapus-*` (penghapusan terputus; butuh unit pembersih
+  root M5a3, helper sesi tidak menyapunya) dan `akar/<slot>/<id>` yatim tanpa `sesi/<id>`. Isi `masuk/` ikut
   kuota slot (di-`chproj` saat pra). Kuota per sesi sungguhan butuh project id per sesi + `limit` saat
   pra; ditunda sampai ada kebutuhan.
 - **Log stream/stderr/status di root fs tanpa batas ukuran.** `/var/log/seneschal/sesi/` berada di root

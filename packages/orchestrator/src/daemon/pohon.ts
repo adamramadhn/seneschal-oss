@@ -58,7 +58,7 @@ function catatAman(catat: Catat | undefined, k: Record<string, unknown>) {
 
 /**
  * Jalur 1: akhiri pohon sesi `sesi` di `slot` sesudah alurnya selesai. Hanya bila status mencatat sesi itu
- * SELESAI (di slot yang sama) dan bundle keluarannya tak tertinggal; selain itu dibiarkan untuk sapuan.
+ * selesai (di slot yang sama); selain itu dibiarkan untuk sapuan.
  */
 export async function akhiriPohonSetelahSesi(
   k: KonfigPohon,
@@ -69,7 +69,9 @@ export async function akhiriPohonSetelahSesi(
     if (!RE_UUID.test(sesi) || !(SLOT as readonly unknown[]).includes(slot)) return;
     const r = k.status.sesiDenganId(sesi);
     if (!r || r.selesaiMs === null || r.slot !== slot) return;
-    if (keluarBelumDiambil(k.spool, slot, sesi)) return;
+    // Alur sudah selesai: keluaran sudah diambil. Bundle di `keluar/` TIDAK jadi syarat di sini (di produksi
+    // `keluar/` milik slot dan tak bisa dihapus daemon, jadi `hasil.bundle` selalu tertinggal); syarat bundle
+    // hanya berlaku di sapuan (crash di antara `selesaiSesi` dan `terimaBundle`).
     const hasil = await k.akhiri(slot, sesi);
     if (hasil !== "tidak_ada")
       catatAman(k.catat, {
@@ -150,8 +152,8 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
     catatAman(k.catat, { kejadian: "pohon_sesi_sapuan_galat", sebab: "daftar_gagal" });
     return hasil;
   }
-  const hidup = k.hidup();
-  const slotHidup = k.slotHidup?.() ?? new Set<string>();
+  const hidup = () => k.hidup();
+  const slotHidup = () => k.slotHidup?.() ?? new Set<string>();
   const sekarang = jam();
   // Entri backoff untuk pohon yang sudah hilang dibuang (peta tak tumbuh tanpa batas).
   const masihAda = new Set(nama.map(({ id }) => id));
@@ -164,7 +166,7 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
     }
     hasil.diperiksa++;
     try {
-      if (hidup.has(id) || unit.some((u) => u.endsWith(`@${id}.service`))) continue;
+      if (hidup().has(id) || unit.some((u) => u.endsWith(`@${id}.service`))) continue;
       if ((gagalSampai.get(id)?.sampaiMs ?? 0) > sekarang) continue;
       const r = k.status.sesiDenganId(id);
       let slot: Slot | undefined;
@@ -187,16 +189,34 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
         if (sekarang - mtimeMs < UMUR_TAK_PASTI_MS) continue;
         slot = SLOT.find((s) => existsSync(join(k.spool, "akar", s, id)));
       }
-      if (slot !== undefined && slotHidup.has(slot)) continue; // slot dipegang sesi yang masih bersiap
+      // Penjaga dibaca ULANG tepat sebelum bertindak: akhir sebelumnya bisa memakan menit, sementara itu
+      // sesi baru bisa mulai/bersiap atau unit muncul.
+      if (hidup().has(id)) continue;
+      if (slot !== undefined && slotHidup().has(slot)) continue; // slot dipegang sesi yang masih bersiap
+      try {
+        if ((await k.unitAktif()).some((u) => u.endsWith(`@${id}.service`))) continue;
+      } catch {
+        continue;
+      }
       let h: HasilAkhiriPohon;
-      if (slot === undefined) {
-        // Tak pernah dikunci pra dan slot tak diketahui: pohon milik daemon, hapus langsung.
+      try {
+        if (slot === undefined) {
+          // Slot tak diketahui dan tak ada akar: pohon harus milik daemon sendiri; hapus langsung.
+          percobaan++;
+          const uid = process.getuid?.();
+          const st = lstatSync(join(dirSesi, id));
+          if (uid === undefined || st.uid !== uid) h = "gagal";
+          else {
+            rmSync(join(dirSesi, id), { recursive: true, force: true });
+            h = existsSync(join(dirSesi, id)) ? "gagal" : "diakhiri";
+          }
+        } else {
+          h = await k.akhiri(slot, id);
+          if (h !== "slot_sibuk") percobaan++;
+        }
+      } catch {
         percobaan++;
-        rmSync(join(dirSesi, id), { recursive: true, force: true });
-        h = existsSync(join(dirSesi, id)) ? "gagal" : "diakhiri";
-      } else {
-        h = await k.akhiri(slot, id);
-        if (h !== "slot_sibuk") percobaan++;
+        h = "gagal";
       }
       if (h === "diakhiri") {
         hasil.diakhiri++;

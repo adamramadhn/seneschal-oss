@@ -146,12 +146,11 @@ describe("akhiriPohonSetelahSesi (jalur 1: sesudah alur sesi selesai)", () => {
     expect(l.panggilan).toEqual([]);
   });
 
-  it("bundle keluaran belum diambil → TIDAK diakhiri (dibiarkan untuk sapuan)", async () => {
+  it("hasil.bundle masih ada di keluar/ (produksi: milik slot, tak terhapus daemon) → hook TETAP mengakhiri", async () => {
     const l = lingkungan();
     const sesi = l.pohon({ selesai: 1000, bundle: true });
     await akhiriPohonSetelahSesi(l.k, "p1", sesi);
-    expect(l.panggilan).toEqual([]);
-    expect(existsSync(join(l.spool, "sesi", sesi))).toBe(true);
+    expect(l.panggilan).toEqual([{ slot: "p1", sesi }]);
   });
 
   it("akhiri melempar atau gagal → tak melempar, dicatat gagal", async () => {
@@ -276,6 +275,43 @@ describe("sapuPohonSesi (jalur 2: daemon start / berkala)", () => {
     expect(existsSync(join(l.spool, "sesi", sesi))).toBe(true);
   });
 
+  it("slot menjadi hidup SELAMA sapuan (sesi mulai bersiap) → pohon berikutnya di slot itu tak disentuh", async () => {
+    const l = lingkungan();
+    const a = l.pohon({ selesai: 50 * JAM, slot: "p1", umurDir: 100 * JAM });
+    const b = l.pohon({ selesai: 49 * JAM, slot: "p2", umurDir: 90 * JAM });
+    const slotHidup = new Set<string>();
+    const akhiriAsli = l.k.akhiri;
+    l.k.akhiri = async (slot, sesi) => {
+      const h = await akhiriAsli(slot, sesi);
+      slotHidup.add("p2"); // sesi baru mulai bersiap di p2 selagi akhir pertama berjalan
+      return h;
+    };
+    await sapuPohonSesi({
+      ...l.k,
+      hidup: () => new Set(),
+      slotHidup: () => slotHidup,
+      unitAktif: async () => [],
+    });
+    expect(l.panggilan.map((p) => p.sesi)).toEqual([a]);
+    expect(existsSync(join(l.spool, "sesi", b))).toBe(true);
+  });
+
+  it("unit untuk sesi muncul SELAMA sapuan → pohon itu tak disentuh (daftar unit dibaca ulang)", async () => {
+    const l = lingkungan();
+    const a = l.pohon({ selesai: 50 * JAM, slot: "p1", umurDir: 100 * JAM });
+    const b = l.pohon({ selesai: 49 * JAM, slot: "p2", umurDir: 90 * JAM });
+    let unit: string[] = [];
+    const akhiriAsli = l.k.akhiri;
+    l.k.akhiri = async (slot, sesi) => {
+      const h = await akhiriAsli(slot, sesi);
+      unit = [`seneschal-sesi-p2@${b}.service`];
+      return h;
+    };
+    await sapuPohonSesi({ ...l.k, hidup: () => new Set(), unitAktif: async () => unit });
+    expect(l.panggilan.map((p) => p.sesi)).toEqual([a]);
+    expect(existsSync(join(l.spool, "sesi", b))).toBe(true);
+  });
+
   it("akhiri gagal / melempar untuk satu pohon → dihitung gagal, pohon lain tetap diproses, tak melempar", async () => {
     const l = lingkungan();
     l.pohon({ selesai: 10 * JAM });
@@ -285,8 +321,11 @@ describe("sapuPohonSesi (jalur 2: daemon start / berkala)", () => {
     });
     const h = await sapu(l);
     expect(h).toMatchObject({ diperiksa: 2, diakhiri: 0, gagal: 2 });
-    l.setHasil("gagal");
-    expect(await sapu(l)).toMatchObject({ gagal: 2 });
+    // Lemparan diperlakukan sebagai gagal: backoff, tak diulang pada sapuan berikut.
+    expect(l.gagalSampai.size).toBe(2);
+    l.panggilan.length = 0;
+    expect(await sapu(l)).toMatchObject({ gagal: 0 });
+    expect(l.panggilan).toEqual([]);
   });
 
   it("slot_sibuk → ditunda (pohon tetap), bukan gagal, tak dicatat per pohon, tak memakan batas", async () => {
@@ -320,8 +359,10 @@ describe("sapuPohonSesi (jalur 2: daemon start / berkala)", () => {
 
   it("pohon yang selalu gagal (terlama) tak memblokir yang lain dan di-backoff: tak diulang/dicatat tiap sapuan", async () => {
     const l = lingkungan();
-    const macet = l.pohon({ selesai: 50 * JAM });
-    const lain = Array.from({ length: MAKS_AKHIR_PER_SAPUAN + 1 }, () => l.pohon({ selesai: JAM }));
+    const macet = l.pohon({ selesai: 50 * JAM, umurDir: 100 * JAM });
+    const lain = Array.from({ length: MAKS_AKHIR_PER_SAPUAN + 1 }, () =>
+      l.pohon({ selesai: JAM, umurDir: 10 * JAM }),
+    );
     const akhiriAsli = l.k.akhiri;
     l.k.akhiri = async (slot, sesi) => {
       if (sesi !== macet) return akhiriAsli(slot, sesi);

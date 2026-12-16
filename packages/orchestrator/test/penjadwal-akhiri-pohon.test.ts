@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -240,6 +240,30 @@ describe("akhiriPohonSesi: masuk/akhir + start sekali lagi (jalur yang sama deng
     expect(existsSync(join(sp, "sesi", sesi2))).toBe(true);
     lepas();
     await pertama;
+  });
+
+  it("deps.json dan bundle milik daemon di masuk/ dibuang sebelum akhir ditulis (pra tak bekerja berat)", async () => {
+    const sesi = randomUUID();
+    const sp = spool(sesi);
+    const masuk = join(sp, "sesi", sesi, "masuk");
+    for (const n of ["deps.json", "basis.bundle", "review.bundle", "prompt.txt"])
+      writeFileSync(join(masuk, n), "x");
+    const s = systemd(sp, sesi);
+    expect(await akhiriPohonSesi({ slot: "p1", sesi, spool: sp, systemctl: s.f, pollMs: 1 })).toBe(
+      "diakhiri",
+    );
+    expect(s.masukSaatStart[0]?.sort()).toEqual(["akhir", "prompt.txt"]);
+  });
+
+  it("akar ada hanya di slot LAIN → bukan 'tak pernah dikunci': lewat akhir + start (bukan hapus langsung)", async () => {
+    const sesi = randomUUID();
+    const sp = spool(sesi, { tanpaAkar: true });
+    mkdirSync(join(sp, "akar", "rev", sesi), { recursive: true });
+    const s = systemd(sp, sesi);
+    expect(await akhiriPohonSesi({ slot: "p1", sesi, spool: sp, systemctl: s.f, pollMs: 1 })).toBe(
+      "diakhiri",
+    );
+    expect(jenisPerintah(s.argv)).toContain("start");
   });
 
   it("masukan tak sah (slot/uuid) → gagal tanpa melempar", async () => {

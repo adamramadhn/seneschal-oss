@@ -34,6 +34,7 @@ import {
   buatPeluncurSystemd,
   daftarkanPeluncurSystemd,
   JALUR_SPOOL_BAWAAN,
+  slotSedangDipegang,
 } from "../penjadwal/peluncur-systemd.js";
 import { PenghitungProbe, PROBE_PER_HARI_BAWAAN } from "../penjadwal/probe.js";
 import { type PenghentiSesi, parseNamaUnit, SLOT, type Slot } from "../penjadwal/slot.js";
@@ -517,13 +518,15 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const unitGerbang = o.timpa?.unit ?? unit;
       // Id sesi probe (acak, dibuat di sini): sesi probe boleh dihentikan tetapi tak dihitung di audit `henti_plafon`.
       const idProbe = new Set<string>();
+      // Id sesi yang pohonnya sedang diakhiri (unit `masuk/akhir`): bukan sesi kerja, tak dihitung di audit plafon.
+      const idAkhir = new Set<string>();
       const jumlahBerjalan = async () => {
         const id = new Set((siklus?.berjalan() ?? []).map((p) => p.sesi));
         try {
           for (const n of await unitGerbang.daftarUnitAktif()) {
             const u = parseNamaUnit(n);
             // Probe bukan sesi kerja: tak dihitung (jalur plafon tak menulis audit `jumlah: 0` selama probe).
-            if (u && !idProbe.has(u.id)) id.add(u.id);
+            if (u && !idProbe.has(u.id) && !idAkhir.has(u.id)) id.add(u.id);
           }
         } catch {
           // Daftar unit gagal dibaca (mis. sesudah restart: `berjalan()` kosong, sesi nyata hanya ada sebagai
@@ -548,13 +551,17 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
           kena.map((u) => penghenti.hentikan(u.slot, u.id, true)),
         );
         // Probe tetap dihentikan di atas, tetapi tak masuk hitungan audit (bukan sesi kerja).
-        const dihitung = hasil.filter((_, i) => !idProbe.has((kena[i] as { id: string }).id));
+        const dihitung = hasil.filter((_, i) => {
+          const id = (kena[i] as { id: string }).id;
+          return !idProbe.has(id) && !idAkhir.has(id);
+        });
         const gagal = dihitung.filter((h) => h.status === "rejected").length;
         return { dihentikan: Math.max(dibatalkan, dihitung.length - gagal), gagal };
       };
       // Slot `plan` bebas untuk probe: tak ada perencana berjalan (proses ini) dan tak ada unit di slot itu.
       const slotProbeBebas = async () => {
         if ((siklus?.berjalan() ?? []).some((p) => p.slot === "plan")) return false;
+        if (slotSedangDipegang().has("plan")) return false; // akhir pohon sedang memegang slot plan
         try {
           return !(await unitGerbang.daftarUnitAktif()).some(
             (n) => parseNamaUnit(n)?.slot === "plan",
@@ -605,13 +612,19 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
       const konfigPohon = {
         spool,
         status,
-        akhiri: (slot: Slot, sesi: string) =>
-          akhiriPohonSesi({
-            slot,
-            sesi,
-            spool,
-            ...(o.systemctlPohon && { systemctl: o.systemctlPohon, pollMs: 10 }),
-          }),
+        akhiri: async (slot: Slot, sesi: string) => {
+          idAkhir.add(sesi);
+          try {
+            return await akhiriPohonSesi({
+              slot,
+              sesi,
+              spool,
+              ...(o.systemctlPohon && { systemctl: o.systemctlPohon, pollMs: 10 }),
+            });
+          } finally {
+            idAkhir.delete(sesi);
+          }
+        },
         catat,
       };
       const konfig: KonfigSiklus = {
@@ -645,6 +658,8 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         kuota: gerbangKuota,
         idSesi: () => randomUUID(),
         setelahSesi: (slot, sesi) => jembatan.cabut(slot, sesi),
+        // Slot yang dipegang akhir pohon dilihat penjadwal sebagai terisi (tak memakai jatah harian untuk SLOT_AKTIF).
+        slotDipegang: slotSedangDipegang,
         ...(pohonAktif && {
           akhiriPohon: (slot, sesi) => akhiriPohonSetelahSesi(konfigPohon, slot, sesi),
         }),

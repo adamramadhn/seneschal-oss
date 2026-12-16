@@ -128,6 +128,8 @@ export interface KonfigSiklus {
    * galatnya diabaikan (sisa disapu rekonsiliasi pohon sesi).
    */
   akhiriPohon?: (slot: Slot, sesi: string) => Promise<void>;
+  /** Slot yang dipegang pekerjaan di luar siklus (mis. akhir pohon dari sapuan): dianggap terisi oleh penjadwal. */
+  slotDipegang?: () => ReadonlySet<Slot>;
   catat?: (k: Record<string, unknown>) => void;
 }
 
@@ -517,6 +519,14 @@ export class SiklusDaemon {
     for (const p of this.jalan.values()) {
       try {
         tabel.alokasi(p.slot, p.sesi);
+      } catch {
+        anomaliSlot = true;
+      }
+    }
+    for (const slot of this.k.slotDipegang?.() ?? []) {
+      if (tabel.pemegang(slot) !== undefined) continue;
+      try {
+        tabel.alokasi(slot, `dipegang-${slot}`);
       } catch {
         anomaliSlot = true;
       }

@@ -4,6 +4,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
@@ -488,6 +489,12 @@ export function daftarkanPeluncurSystemd<S extends SlotSandbox>(
   return terdaftar;
 }
 
+/** Berkas `masuk/` yang membuat pra bekerja berat (salin bundle, bangun deps); tak perlu untuk akhir sesi. */
+const BERKAS_MASUK_BERAT = ["deps.json", "basis.bundle", "review.bundle"] as const;
+
+/** Slot yang kini dipegang giliran/akhir pohon di proses ini (untuk penjadwal/probe agar tak memakai slot itu). */
+export const slotSedangDipegang = (): ReadonlySet<Slot> => new Set(slotSibuk);
+
 /** Batas tunggu pohon hilang sesudah `start` akhir (pasca menghapus pohon; `start` sendiri sudah menunggu job). */
 const TUNGGU_AKHIR_MS = 60_000;
 
@@ -529,9 +536,20 @@ export async function akhiriPohonSesi(o: OpsiAkhiriPohonSesi): Promise<HasilAkhi
     if (slotSibuk.has(o.slot)) return "slot_sibuk";
     slotSibuk.add(o.slot);
     try {
-      // Tak pernah dikunci pra (tak ada `akar/<slot>/<id>`): pohon masih milik daemon, tak perlu pra penuh
-      // (salin bundle/clone/deps) hanya untuk dihapus; hapus langsung di bawah mutex slot.
-      if (!existsSync(join(spool, "akar", o.slot, o.sesi))) {
+      // Tak pernah dikunci pra (tak ada `akar/<slot apa pun>/<id>`) DAN pohon milik uid daemon: pra penuh
+      // (salin bundle/clone/deps) hanya untuk menghapus tak perlu; hapus langsung di bawah mutex slot.
+      // Ada akar di slot mana pun, atau pohon bukan milik daemon → lewat `masuk/akhir` + start / lewati.
+      const adaAkar = (SLOT as readonly string[]).some((sl) =>
+        existsSync(join(spool, "akar", sl, o.sesi)),
+      );
+      if (!adaAkar) {
+        const uid = process.getuid?.();
+        let milikDaemon = false;
+        try {
+          const st = lstatSync(dir);
+          milikDaemon = st.isDirectory() && uid !== undefined && st.uid === uid;
+        } catch {}
+        if (!milikDaemon) return "gagal";
         rmSync(dir, { recursive: true, force: true });
         return existsSync(dir) ? "gagal" : "diakhiri";
       }
@@ -542,6 +560,12 @@ export async function akhiriPohonSesi(o: OpsiAkhiriPohonSesi): Promise<HasilAkhi
       const r = await rekonstruksiSlot(new SumberUnitSystemd(kueri));
       if (r.anomali || r.tabel.pemegang(o.slot) !== undefined) return "slot_sibuk";
       const unit = namaUnitSesi(o.slot, o.sesi);
+      // Pra menyalin bundle dan membangun deps dari `masuk/` bila ada (helper menoleransi yang hilang): buang
+      // dulu milik daemon itu agar akhir tak memicu kerja berat.
+      for (const nama of BERKAS_MASUK_BERAT)
+        try {
+          unlinkSync(join(dir, "masuk", nama));
+        } catch {}
       tulis(join(dir, "masuk"), "akhir", "");
       const s = await job(["--no-ask-password", "start", "--", unit]);
       if (s.kode !== 0) {
