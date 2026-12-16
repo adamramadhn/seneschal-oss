@@ -4,6 +4,7 @@ export * from "./jembatan.js";
 export * from "./masuk.js";
 export * from "./perakitan.js";
 export * from "./perencanaan.js";
+export * from "./pohon.js";
 export * from "./probe.js";
 export * from "./pwa.js";
 export * from "./siklus.js";

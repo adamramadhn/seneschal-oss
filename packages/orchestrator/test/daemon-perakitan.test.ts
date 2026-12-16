@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -1105,6 +1106,80 @@ describe("seneschal daemon dengan perakitan produksi", () => {
       (r.siklus as Apa).k.setelahSesi("p1", UUID);
       expect(j?.registri.berlakuId(kap?.id as string)).toBe(false);
       expect(existsSync(kap?.path as string)).toBe(false);
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("pohon sesi: peluncur disuntik tanpa systemctlPohon → hook akhir pohon tak dipasang (tes tak menyentuh systemctl host)", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+      })(k, kred, { env: ENV, catat: () => {} })(st);
+      expect((r.siklus as Apa).k.akhiriPohon).toBeUndefined();
+    } finally {
+      st.tutup();
+    }
+  });
+
+  it("pohon sesi: hook produksi mengakhiri pohon sesi SELESAI lewat masuk/akhir + start; sesi belum selesai tak disentuh", async () => {
+    const l = lingkungan();
+    const status = dirSementara();
+    const k = uraiKonfigDaemon(["--status-dir", status], ENV);
+    const kred = {
+      github: "RAHASIA-gh-0123456789",
+      cairnAgent: "RAHASIA-ag-0123456789",
+      cairnSystem: "RAHASIA-sy-0123456789",
+    };
+    const st = await bukaStatusDaemon({ dir: status });
+    const sesiLain = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+    const argv: string[][] = [];
+    const log: Record<string, unknown>[] = [];
+    try {
+      const r = await perakitanProduksi({
+        ...l,
+        peluncurSlot: () => ({ jalankan: async () => ({ jenis: "spawn_gagal", alasan: "UJI" }) }),
+        systemctlPohon: async (a) => {
+          argv.push([...a]);
+          if (a.includes("start"))
+            rmSync(join(l.spool, "sesi", UUID), { recursive: true, force: true });
+          return {
+            kode: a[0] === "is-active" ? 3 : 0,
+            stdout: a[0] === "is-active" ? "inactive\n" : "",
+          };
+        },
+      })(k, kred, { env: ENV, catat: (x) => void log.push(x) })(st);
+      for (const id of [UUID, sesiLain]) {
+        mkdirSync(join(l.spool, "sesi", id, "masuk"), { recursive: true });
+        st.mulaiSesi({ sesi: id, task: "T-5", jenis: "pekerja", slot: "p1", putaran: 0 });
+      }
+      st.selesaiSesi(UUID, "SELESAI");
+      await (r.siklus as Apa).k.akhiriPohon("p1", UUID);
+      await (r.siklus as Apa).k.akhiriPohon("p1", sesiLain); // belum selesai menurut status
+      const start = argv.filter((a) => a.includes("start"));
+      expect(start).toEqual([
+        ["--no-ask-password", "start", "--", `seneschal-sesi-p1@${UUID}.service`],
+      ]);
+      expect(existsSync(join(l.spool, "sesi", UUID))).toBe(false);
+      expect(existsSync(join(l.spool, "sesi", sesiLain, "masuk"))).toBe(true);
+      expect(log).toContainEqual(
+        expect.objectContaining({
+          kejadian: "pohon_sesi_diakhiri",
+          sumber: "setelah_sesi",
+          sesi: UUID,
+          hasil: "diakhiri",
+        }),
+      );
     } finally {
       st.tutup();
     }

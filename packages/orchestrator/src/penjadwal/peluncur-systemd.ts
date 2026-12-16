@@ -487,3 +487,80 @@ export function daftarkanPeluncurSystemd<S extends SlotSandbox>(
   sandboxTerdaftar.add(slot);
   return terdaftar;
 }
+
+/** Batas tunggu pohon hilang sesudah `start` akhir (pasca menghapus pohon; `start` sendiri sudah menunggu job). */
+const TUNGGU_AKHIR_MS = 60_000;
+
+export interface OpsiAkhiriPohonSesi {
+  slot: Slot;
+  /** UUID huruf kecil sesi yang pohonnya diakhiri. */
+  sesi: string;
+  spool?: string;
+  /** Untuk tes: dipakai untuk SEMUA verb (bawaan: kueri 30 dtk, `start` `BATAS_SYSTEMCTL_JOB_MS`). */
+  systemctl?: PelaksanaSystemctl;
+  pollMs?: number;
+  jam?: () => number;
+}
+
+/**
+ * Hasil `akhiriPohonSesi`:
+ * - `diakhiri`: pohon `sesi/<id>` sudah hilang;
+ * - `tidak_ada`: tak ada pohon (tak ada yang dikerjakan);
+ * - `slot_sibuk`: slot dipakai (giliran di proses ini, unit aktif/anomali di systemd): TIDAK ada yang ditulis/di-start;
+ * - `gagal`: daftar unit tak terbaca, penulisan `akhir`/`start` gagal, atau pohon belum hilang setelah tunggu.
+ */
+export type HasilAkhiriPohon = "diakhiri" | "tidak_ada" | "slot_sibuk" | "gagal";
+
+/**
+ * Akhiri pohon sesi yang SUDAH selesai (README: "daemon mengakhiri sesi dengan menulis `masuk/akhir` lalu
+ * `start` sekali lagi": wrapper keluar 0, pasca menghapus pohon dan `akar/<slot>/<id>`). Memakai mutex slot
+ * yang sama dengan giliran (`slotSibuk`) dan syarat yang sama dengan `start` giliran: slot kosong menurut
+ * systemd (`rekonstruksiSlot`), karena `start` pada slot yang dipegang sesi lain akan menumpuk unit.
+ * Pemanggil wajib sudah memastikan sesi tak akan dilanjutkan (`--resume`) dan keluarannya sudah diambil.
+ * Tak pernah melempar; gagal = `gagal`/`slot_sibuk` (pohon tertinggal, disapu rekonsiliasi daemon).
+ */
+export async function akhiriPohonSesi(o: OpsiAkhiriPohonSesi): Promise<HasilAkhiriPohon> {
+  try {
+    if (!(SLOT as readonly unknown[]).includes(o.slot) || !RE_UUID.test(o.sesi)) return "gagal";
+    const spool = o.spool ?? JALUR_SPOOL_BAWAAN;
+    if (!isAbsolute(spool)) return "gagal";
+    const dir = join(spool, "sesi", o.sesi);
+    if (!existsSync(dir)) return "tidak_ada";
+    if (slotSibuk.has(o.slot)) return "slot_sibuk";
+    slotSibuk.add(o.slot);
+    try {
+      const kueri = o.systemctl ?? pelaksanaSystemctl();
+      const job = o.systemctl ?? pelaksanaSystemctl(undefined, BATAS_SYSTEMCTL_JOB_MS);
+      const jam = o.jam ?? Date.now;
+      const pollMs = o.pollMs ?? 500;
+      const r = await rekonstruksiSlot(new SumberUnitSystemd(kueri));
+      if (r.anomali || r.tabel.pemegang(o.slot) !== undefined) return "slot_sibuk";
+      const unit = namaUnitSesi(o.slot, o.sesi);
+      tulis(join(dir, "masuk"), "akhir", "");
+      const s = await job(["--no-ask-password", "start", "--", unit]);
+      if (s.kode !== 0) {
+        // Klien dibunuh/timeout: job mungkin tetap jalan → hentikan agar tak ada unit tanpa pengawas.
+        if (s.kode === null) await job(["--no-ask-password", "stop", "--", unit]).catch(() => {});
+        return "gagal";
+      }
+      const akhir = jam() + TUNGGU_AKHIR_MS;
+      for (;;) {
+        const a = await kueri(["is-active", "--", unit]);
+        const st = a.stdout.trim();
+        const hidup =
+          a.kode === null ||
+          st === "active" ||
+          st === "activating" ||
+          st === "deactivating" ||
+          st === "reloading";
+        if (!hidup || jam() >= akhir) break;
+        await tidur(pollMs);
+      }
+      return existsSync(dir) ? "gagal" : "diakhiri";
+    } finally {
+      slotSibuk.delete(o.slot);
+    }
+  } catch {
+    return "gagal";
+  }
+}

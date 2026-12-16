@@ -30,6 +30,7 @@ import {
   PLAFON_KUOTA_BAWAAN,
 } from "../penjadwal/kuota.js";
 import {
+  akhiriPohonSesi,
   buatPeluncurSystemd,
   daftarkanPeluncurSystemd,
   JALUR_SPOOL_BAWAAN,
@@ -37,12 +38,17 @@ import {
 import { PenghitungProbe, PROBE_PER_HARI_BAWAAN } from "../penjadwal/probe.js";
 import { type PenghentiSesi, parseNamaUnit, SLOT, type Slot } from "../penjadwal/slot.js";
 import { gerbangSumberDaya, sumberSumberDayaLokal } from "../penjadwal/sumberdaya.js";
-import { PenghentiSesiSystemd, SumberUnitSystemd } from "../penjadwal/systemd.js";
+import {
+  type PelaksanaSystemctl,
+  PenghentiSesiSystemd,
+  SumberUnitSystemd,
+} from "../penjadwal/systemd.js";
 import { ServerPwa } from "../pwa/server.js";
 import type { SlotSandbox } from "../reviewer/sandbox.js";
 import { GerbangKuota } from "./gerbang-kuota.js";
 import { JALUR_JEMBATAN_BAWAAN, JembatanSlot } from "./jembatan.js";
 import { envGhDaemon, GalatDaemon, type SiapkanPerakitan } from "./masuk.js";
+import { akhiriPohonSetelahSesi, INTERVAL_SAPU_POHON_MS, sapuPohonSesi } from "./pohon.js";
 import { pelaksanaProbe } from "./probe.js";
 import { alarmJournal, PenyediaPwaDaemon, sumberArahanDaemon, sumberTugasDaemon } from "./pwa.js";
 import { type GiliranJenis, type KonfigSiklus, type RuangSesi, SiklusDaemon } from "./siklus.js";
@@ -122,6 +128,14 @@ export interface OpsiPerakitan {
   peluncurSlot?: (slot: Slot) => Peluncur;
   /** Tes: pabrik peluncur produksi (mis. `buatPeluncurSystemd` dengan `systemctl` palsu). */
   pabrikPeluncur?: PabrikPeluncur;
+  /**
+   * Tes: `systemctl` pengganti untuk mengakhiri/menyapu pohon sesi (`masuk/akhir` + start). Tanpa ini, pohon
+   * HANYA diakhiri/disapu bila peluncur produksi dipakai (tanpa `peluncurSlot`/`pabrikPeluncur` suntikan),
+   * agar tes yang menyuntikkan peluncur tak menyentuh `systemctl` host.
+   */
+  systemctlPohon?: PelaksanaSystemctl;
+  /** Tes: interval sapuan pohon sesi (bawaan `INTERVAL_SAPU_POHON_MS`). */
+  intervalSapuPohonMs?: number;
   /** Tes: penimpa konfigurasi siklus akhir (mis. sumber unit, Cairn palsu). */
   timpa?: Partial<KonfigSiklus>;
   /** Berkas bacaan kuota egress (bawaan `/run/seneschal/kuota/7d.json`). */
@@ -572,6 +586,22 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         hentikanSemua,
         catat,
       });
+      // Pohon sesi (`sesi/<id>`) diakhiri sesudah sesi selesai dan disapu berkala (`pohon.ts`).
+      const pohonAktif =
+        o.systemctlPohon !== undefined ||
+        (o.peluncurSlot === undefined && o.pabrikPeluncur === undefined);
+      const konfigPohon = {
+        spool,
+        status,
+        akhiri: (slot: Slot, sesi: string) =>
+          akhiriPohonSesi({
+            slot,
+            sesi,
+            spool,
+            ...(o.systemctlPohon && { systemctl: o.systemctlPohon, pollMs: 10 }),
+          }),
+        catat,
+      };
       const konfig: KonfigSiklus = {
         repo: k.repo,
         project: k.project,
@@ -603,6 +633,9 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
         kuota: gerbangKuota,
         idSesi: () => randomUUID(),
         setelahSesi: (slot, sesi) => jembatan.cabut(slot, sesi),
+        ...(pohonAktif && {
+          akhiriPohon: (slot, sesi) => akhiriPohonSetelahSesi(konfigPohon, slot, sesi),
+        }),
         catat,
         ...o.timpa,
       };
@@ -664,8 +697,28 @@ export function perakitanProduksi(o: OpsiPerakitan = {}): SiapkanPerakitan {
               });
           }, PANTAU_KUOTA_MS);
           pemantau.unref();
+          // Sapuan pohon sesi yang tak diakhiri alur biasa (daemon crash, akhir gagal): sekali saat start
+          // (latar, tak menahan start) lalu berkala. Galat tak pernah menjatuhkan daemon.
+          let sapuJalan = false;
+          const sapuPohon = () => {
+            if (!pohonAktif || sapuJalan) return;
+            sapuJalan = true;
+            sapuPohonSesi({
+              ...konfigPohon,
+              hidup: () => new Set(s.berjalan().map((b) => b.sesi)),
+              unitAktif: () => new SumberUnitSystemd(o.systemctlPohon).daftarUnitAktif(),
+            })
+              .catch(() => catat({ kejadian: "pohon_sesi_sapuan_galat" }))
+              .finally(() => {
+                sapuJalan = false;
+              });
+          };
+          const penyapu = setInterval(sapuPohon, o.intervalSapuPohonMs ?? INTERVAL_SAPU_POHON_MS);
+          penyapu.unref();
+          sapuPohon();
           return async () => {
             clearInterval(pemantau);
+            clearInterval(penyapu);
             await Promise.allSettled([pwa?.henti(), hentiJembatan()]);
           };
         },
