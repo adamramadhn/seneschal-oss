@@ -186,7 +186,7 @@ describe("akhiriPohonSesi: masuk/akhir + start sekali lagi (jalur yang sama deng
     const sesi = randomUUID();
     const sp = spool(sesi);
     const s = systemd(sp, sesi, {
-      unitAktif: "seneschal-sesi-zz@bukan-uuid.service loaded active\n",
+      unitAktif: `seneschal-sesi-zz${"@"}bukan-uuid.service loaded active\n`,
     });
     expect(await akhiriPohonSesi({ slot: "p1", sesi, spool: sp, systemctl: s.f })).toBe(
       "slot_sibuk",

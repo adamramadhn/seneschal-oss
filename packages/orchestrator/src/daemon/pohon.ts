@@ -154,8 +154,8 @@ export async function sapuPohonSesi(k: KonfigSapuPohon): Promise<HasilSapuPohon>
   const slotHidup = k.slotHidup?.() ?? new Set<string>();
   const sekarang = jam();
   // Entri backoff untuk pohon yang sudah hilang dibuang (peta tak tumbuh tanpa batas).
-  const ada = new Set(nama.map((n) => n.id));
-  for (const id of gagalSampai.keys()) if (!ada.has(id)) gagalSampai.delete(id);
+  const masihAda = new Set(nama.map(({ id }) => id));
+  for (const id of gagalSampai.keys()) if (!masihAda.has(id)) gagalSampai.delete(id);
   let percobaan = 0;
   for (const { id, mtimeMs } of nama) {
     if (percobaan >= maks) {
