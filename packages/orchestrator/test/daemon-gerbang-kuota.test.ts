@@ -1104,6 +1104,77 @@ describe("GerbangKuota: audit henti_plafon per episode (anti-banjir), retry hent
     expect(baris(d)[0]).toMatchObject({ jumlah: 2, gagal: 0 });
   });
 
+  describe("audit tertunda (DB tulis gagal): tanpa banjir journal, dibuang saat episode berakhir, payload TERBARU", () => {
+    const hitung = (d: ReturnType<typeof dunia>, k: string) =>
+      d.catatan.filter((c) => c.kejadian === k).length;
+
+    it("DB mati 5 lintasan: kuota_henti_plafon dan kuota_audit_gagal masing-masing SEKALI; DB pulih → 1 baris tanpa journal ganda", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      const tulis = vi.spyOn(d.status, "catatAuditKuota");
+      tulis.mockImplementation(() => {
+        throw new Error("DB mati");
+      });
+      for (let i = 0; i < 5; i++) await lintasan(d, g, 90);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(1);
+      expect(hitung(d, "kuota_audit_gagal")).toBe(1);
+      tulis.mockRestore();
+      await lintasan(d, g, 90);
+      expect(baris(d)).toHaveLength(1);
+      expect(hitung(d, "kuota_henti_plafon")).toBe(1);
+    });
+
+    it("lewat resetsAt (jendela baru) → payload tertunda dibuang, tak ditulis ke jendela baru", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+        throw new Error("DB terkunci");
+      });
+      await lintasan(d, g, 90);
+      d.maju(4 * 86_400_000);
+      d.tulis(90, 0, d.sekarang() / 1000 + 86_400);
+      await g.pantau(true);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    it("bacaan < plafon membuang payload tertunda: kembali ≥ plafon (n=0) tak menulis baris lama", async () => {
+      const d = dunia({ berjalan: 2 });
+      const g = d.buat();
+      vi.spyOn(d.status, "catatAuditKuota").mockImplementationOnce(() => {
+        throw new Error("DB terkunci");
+      });
+      await lintasan(d, g, 90);
+      await lintasan(d, g, 70);
+      await lintasan(d, g, 90);
+      expect(baris(d)).toHaveLength(0);
+    });
+
+    it("retry gagal + hasil henti baru: TIDAK menulis di lintasan yang sama; sesudah pulih yang tertulis payload TERBARU", async () => {
+      const d = dunia({ berjalan: 1 });
+      const hasil = [
+        { dihentikan: 0, gagal: 1 },
+        { dihentikan: 1, gagal: 1 },
+      ];
+      let i = 0;
+      const g = d.buat({
+        hentikanSemua: async () => hasil[Math.min(i++, hasil.length - 1)] as (typeof hasil)[number],
+      });
+      const tulis = vi.spyOn(d.status, "catatAuditKuota");
+      tulis.mockImplementationOnce(() => {
+        throw new Error("1");
+      });
+      tulis.mockImplementationOnce(() => {
+        throw new Error("2");
+      });
+      await lintasan(d, g, 90); // gagal tulis (payload 0/1 tertunda)
+      await lintasan(d, g, 90); // retry gagal; hasil baru 1/1 menggantikan, tak ditulis di lintasan ini
+      expect(baris(d)).toHaveLength(0);
+      await lintasan(d, g, 90); // DB pulih: payload terbaru tertulis
+      expect(baris(d)).toHaveLength(1);
+      expect(baris(d)[0]).toMatchObject({ jumlah: 1, gagal: 1 });
+    });
+  });
+
   it("batas keras per episode: hasil terus berubah → maks BARIS_HENTI_PLAFON_MAKS baris, henti tetap dicoba", async () => {
     const d = dunia({ berjalan: 1 });
     let percobaan = 0;
